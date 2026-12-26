@@ -128,7 +128,7 @@ def keccak256(data: bytes) -> bytes:
 def to_checksum_address(address: str) -> str:
     """Return the EIP-55 checksummed form of a 0x address."""
     if not _ADDRESS_RE.match(address or ""):
-        raise InvalidAddress("Address 0x ke baad 40 hex characters ka hona chahiye.")
+        raise InvalidAddress("The address must be 0x followed by 40 hex characters.")
     lower = address[2:].lower()
     digest = keccak256(lower.encode("ascii")).hex()
     out = ["0x"]
@@ -146,15 +146,16 @@ def validate_address(address: str) -> str:
     address = (address or "").strip()
     if not _ADDRESS_RE.match(address):
         raise InvalidAddress(
-            "Galat address hai. Sahi BEP20 address aisa hota hai: "
-            "0x ke baad 40 characters (0-9, a-f)."
+            "Invalid address. A valid BEP20 address looks like this: "
+            "0x followed by 40 characters (0-9, a-f)."
         )
     checksummed = to_checksum_address(address)
     body = address[2:]
     if body != body.lower() and body != body.upper() and address != checksummed:
         raise InvalidAddress(
-            "Address ka checksum match nahi ho raha — ek bhi character galat "
-            "hua to paisa galat jagah ja sakta hai. Address dobara copy karke bhejo."
+            "The address checksum does not match — even one wrong "
+            "character can send funds to the wrong place. Please copy "
+            "the address again and resend it."
         )
     return checksummed
 
@@ -199,7 +200,7 @@ def parse_hex_int(value: Any) -> int:
     if value in (None, "", "0x"):
         if value == "0x":
             return 0
-        raise RpcError(f"RPC se khaali jawab aaya: {value!r}")
+        raise RpcError(f"Empty response from RPC: {value!r}")
     return int(value, 16)
 
 
@@ -272,7 +273,7 @@ class BscRpc:
                 continue
             self._preferred = idx
             return data.get("result")
-        raise RpcError("Saare BSC RPC endpoints fail ho gaye. " + " | ".join(errors[-3:]))
+        raise RpcError("All BSC RPC endpoints failed. " + " | ".join(errors[-3:]))
 
     async def block_number(self) -> int:
         return parse_hex_int(await self.call("eth_blockNumber", []))
