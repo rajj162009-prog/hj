@@ -6,6 +6,7 @@ endpoints, with automatic fallback to the next endpoint on failure.
 from __future__ import annotations
 
 import asyncio
+import functools
 import itertools
 import re
 import time
@@ -148,8 +149,13 @@ def keccak256(data: bytes) -> bytes:
 
 # ---------------------------------------------------------------- addresses
 
+@functools.lru_cache(maxsize=8192)
 def to_checksum_address(address: str) -> str:
-    """Return the EIP-55 checksummed form of a 0x address."""
+    """Return the EIP-55 checksummed form of a 0x address.
+
+    Cache ke saath: pure-Python keccak har baar ~0.7 ms leta hai aur
+    wahi address (dost, token contract) baar-baar aata hai — cache se
+    dusri baar muft padta hai."""
     if not _ADDRESS_RE.match(address or ""):
         raise InvalidAddress("The address must be 0x followed by 40 hex characters.")
     lower = address[2:].lower()
@@ -284,6 +290,29 @@ class BscRpc:
         self._ids = itertools.count(1)
         self._preferred = 0  # index of last endpoint that worked
         self._client = None  # shared httpx.AsyncClient, lazily created
+        # Balance ka bahut chhota cache (4 sec): bot sirf 4-6 dosto
+        # ke liye hai, isliye /balance ke turant baad /profile ya
+        # /housebalance aaye to wahi jawab muft mil jata hai. Purana
+        # balance dikhne ka khatra nahi rakha: transaction
+        # notification aate hi bot clear_balance_cache() kar deta
+        # hai, aur 4 sec se purana cache waise bhi nahi chalta.
+        self._balance_cache: dict[str, tuple[float, dict[str, int]]] = {}
+        self.balance_cache_ttl = 4.0
+
+    def clear_balance_cache(self) -> None:
+        self._balance_cache.clear()
+
+    def _cached_balance(self, address: str) -> Optional[dict[str, int]]:
+        hit = self._balance_cache.get(address.lower())
+        if hit and time.monotonic() - hit[0] < self.balance_cache_ttl:
+            return dict(hit[1])
+        return None
+
+    def _store_balance(self, address: str,
+                       balances: dict[str, int]) -> dict[str, int]:
+        self._balance_cache[address.lower()] = (
+            time.monotonic(), dict(balances))
+        return balances
 
     async def _default_transport(self, url: str, payload: Any) -> Any:
         import httpx  # lazy: core logic/tests do not need httpx installed
@@ -294,8 +323,13 @@ class BscRpc:
             # HTTP_PROXY in the host env must not break RPC.
             self._client = httpx.AsyncClient(
                 timeout=8.0, trust_env=False,
+                # keepalive_expiry default sirf 5 sec hai — dost kabhi-
+                # kabhi command bhejte hain, tab tak pool thanda ho jata
+                # aur har baar naya TLS handshake lagta. 120 sec garam
+                # rakho; server band kare to httpx khud naya khol leta hai.
                 limits=httpx.Limits(max_connections=20,
-                                    max_keepalive_connections=10))
+                                    max_keepalive_connections=20,
+                                    keepalive_expiry=120.0))
         resp = await self._client.post(url, json=payload)
         resp.raise_for_status()
         return resp.json()
@@ -348,8 +382,18 @@ class BscRpc:
             return data.get("result")
         raise RpcError("All BSC RPC endpoints failed. " + " | ".join(errors[-3:]))
 
-    async def block_number(self) -> int:
-        return parse_hex_int(await self.call("eth_blockNumber", []))
+    async def warm_up(self) -> None:
+        """Pool garam karo (bot shuru hote hi, peeche-peeche): pehle
+        command par TLS handshake ka samay na lage. Fail ho to chup —
+        asli call par fallback hai hi."""
+        try:
+            await self.call("eth_blockNumber", [], timeout=3.0,
+                            max_endpoints=1)
+        except Exception:
+            pass
+
+    async def block_number(self, **kw) -> int:
+        return parse_hex_int(await self.call("eth_blockNumber", [], **kw))
 
     async def get_balance(self, address: str, **kw) -> int:
         """Native BNB balance in wei."""
@@ -365,29 +409,31 @@ class BscRpc:
 
     async def _batch_call(self, requests: list[tuple[str, list]],
                           timeout: float = 3.0,
-                          max_endpoints: int = 2) -> list:
+                          max_endpoints: int = 2,
+                          hedge_after: float = 0.8) -> list:
         """Kai JSON-RPC calls ek hi HTTP request (batch) me bhejo.
 
         Teeno balance ek round-trip me aa jate hain — sabse tez rasta.
-        Endpoint batch support na kare ya fail ho to RpcError, caller
-        parallel individual calls par gir jata hai.
+        Pehla endpoint atka ho to poora timeout (3 sec) intezaar nahi:
+        hedge_after (0.8 sec) par dusra endpoint bhi saath shuru ho
+        jata hai, jo pehle sahi jawab de wahi jeet-ta hai, baaki
+        cancel. Endpoint turant fail ho to agla usi pal shuru.
+        Sab fail hon to RpcError, caller parallel individual calls
+        par gir jata hai.
         """
         ids = [next(self._ids) for _ in requests]
         payload = [{"jsonrpc": "2.0", "id": req_id, "method": method,
                     "params": params}
                    for req_id, (method, params) in zip(ids, requests)]
+        order = self._endpoint_order(max_endpoints)
         errors: list[str] = []
-        for idx in self._endpoint_order(max_endpoints):
+
+        async def attempt(idx: int) -> list:
             url = self.urls[idx]
-            try:
-                data = await asyncio.wait_for(
-                    self._send(url, payload), timeout=timeout)
-            except Exception as exc:  # network error, timeout, HTTP error
-                errors.append(f"{url}: {exc}")
-                continue
+            data = await asyncio.wait_for(
+                self._send(url, payload), timeout=timeout)
             if not isinstance(data, list):
-                errors.append(f"{url}: batch not supported")
-                continue
+                raise RpcError(f"{url}: batch not supported")
             by_id = {item.get("id"): item for item in data
                      if isinstance(item, dict)}
             results = []
@@ -397,24 +443,49 @@ class BscRpc:
                     err = (item or {}).get("error")
                     msg = (err.get("message", str(err))
                            if isinstance(err, dict) else str(err))
-                    errors.append(f"{url}: {msg}")
-                    results = None
-                    break
+                    raise RpcError(f"{url}: {msg}")
                 results.append(item.get("result"))
-            if results is not None:
-                self._preferred = idx
-                return results
+            return results
+
+        pending: dict[asyncio.Task, int] = {}
+        next_pos = 0
+
+        def start_next() -> None:
+            nonlocal next_pos
+            if next_pos < len(order):
+                idx = order[next_pos]
+                next_pos += 1
+                pending[asyncio.ensure_future(attempt(idx))] = idx
+
+        start_next()
+        try:
+            while pending:
+                wait = hedge_after if next_pos < len(order) else None
+                done, _ = await asyncio.wait(
+                    pending, timeout=wait,
+                    return_when=asyncio.FIRST_COMPLETED)
+                if not done:
+                    # Pehla atka hai — dusra endpoint saath lagao.
+                    start_next()
+                    continue
+                for task in done:
+                    idx = pending.pop(task)
+                    if task.cancelled():
+                        continue
+                    exc = task.exception()
+                    if exc is None:
+                        self._preferred = idx
+                        return task.result()
+                    errors.append(str(exc) or type(exc).__name__)
+                if not pending:
+                    start_next()
+        finally:
+            for task in pending:
+                task.cancel()
         raise RpcError("Batch RPC failed. " + " | ".join(errors[-3:]))
 
-    async def balances(self, address: str) -> dict[str, int]:
-        """BNB + every configured token, as fast as possible.
-
-        Pehle ek batch request (ek round-trip, 3 sec timeout, zyada se
-        zyada 2 endpoints). Batch fail ho to teeno calls parallel
-        individual requests me. Aam haal me balance 1-2 sec me aa jata
-        hai; sab kuch hang ho tab bhi ~12 sec me saaf RpcError.
-        """
-        names = [NATIVE_SYMBOL] + list(TOKENS)
+    @staticmethod
+    def _balance_requests(address: str) -> list[tuple[str, list]]:
         requests: list[tuple[str, list]] = [
             ("eth_getBalance", [address, "latest"])]
         for token in TOKENS.values():
@@ -422,12 +493,32 @@ class BscRpc:
             requests.append(("eth_call",
                              [{"to": token["address"], "data": data},
                               "latest"]))
+        return requests
+
+    @staticmethod
+    def _parse_balances(results: list) -> dict[str, int]:
+        names = [NATIVE_SYMBOL] + list(TOKENS)
+        values = [parse_hex_int(results[0])] + [
+            parse_hex_int(r) if r and r != "0x" else 0
+            for r in results[1:]]
+        return dict(zip(names, values))
+
+    async def balances(self, address: str) -> dict[str, int]:
+        """BNB + every configured token, as fast as possible.
+
+        Pehle ek batch request (ek round-trip, 3 sec timeout, atke
+        endpoint par 0.8 sec me dusra endpoint saath). Batch fail ho
+        to teeno calls parallel individual requests me. 4 sec ke
+        andar dobara manga jaye to cache se turant.
+        """
+        cached = self._cached_balance(address)
+        if cached is not None:
+            return cached
         try:
-            results = await self._batch_call(requests)
-            values = [parse_hex_int(results[0])] + [
-                parse_hex_int(r) if r and r != "0x" else 0
-                for r in results[1:]]
-            return dict(zip(names, values))
+            results = await self._batch_call(
+                self._balance_requests(address))
+            return self._store_balance(
+                address, self._parse_balances(results))
         except RpcError:
             pass  # neeche parallel individual calls
         kw = {"timeout": 3.0, "max_endpoints": 2}
@@ -436,14 +527,50 @@ class BscRpc:
             for t in TOKENS.values()
         ]
         values = await asyncio.gather(*coros)
-        return dict(zip(names, values))
+        names = [NATIVE_SYMBOL] + list(TOKENS)
+        return self._store_balance(address, dict(zip(names, values)))
 
-    async def get_block(self, number: int) -> Optional[dict]:
-        return await self.call("eth_getBlockByNumber", [hex(number), True])
+    async def balances_many(self, addresses: list[str],
+                            ) -> list[dict[str, int]]:
+        """Kai wallet ke balance EK hi batch request me.
+
+        /housebalance ke liye: 5 dost = 15 calls, lekin HTTP request
+        sirf ek — ek round-trip, endpoint par bojh bhi kam. Batch
+        fail ho to har wallet ki balances() parallel chalti hai.
+        """
+        if not addresses:
+            return []
+        # Cache me jo hai wo muft, baaki ek batch me.
+        out: list[Optional[dict[str, int]]] = [
+            self._cached_balance(a) for a in addresses]
+        missing = [i for i, hit in enumerate(out) if hit is None]
+        if not missing:
+            return out  # type: ignore[return-value]
+        per_wallet = 1 + len(TOKENS)
+        requests: list[tuple[str, list]] = []
+        for i in missing:
+            requests.extend(self._balance_requests(addresses[i]))
+        try:
+            results = await self._batch_call(requests)
+            for pos, i in enumerate(missing):
+                out[i] = self._store_balance(
+                    addresses[i],
+                    self._parse_balances(
+                        results[pos * per_wallet:(pos + 1) * per_wallet]))
+        except RpcError:
+            fetched = await asyncio.gather(
+                *(self.balances(addresses[i]) for i in missing))
+            for i, balances in zip(missing, fetched):
+                out[i] = balances
+        return out  # type: ignore[return-value]
+
+    async def get_block(self, number: int, **kw) -> Optional[dict]:
+        return await self.call("eth_getBlockByNumber", [hex(number), True],
+                               **kw)
 
     async def get_transfer_logs(
         self, token_address: str, from_block: int, to_block: int,
-        addresses: Optional[list[str]] = None,
+        addresses: Optional[list[str]] = None, **kw,
     ) -> list[dict]:
         """Transfer logs, linked addresses par topic-filter karke.
 
@@ -473,14 +600,15 @@ class BscRpc:
                     "fromBlock": hex(from_block),
                     "toBlock": hex(to_block),
                 }],
+                **kw,
             ) or []
             for entry in logs:
                 key = (entry.get("transactionHash"), entry.get("logIndex"))
                 merged[key] = entry
         return list(merged.values())
 
-    async def get_receipt(self, tx_hash: str) -> Optional[dict]:
-        return await self.call("eth_getTransactionReceipt", [tx_hash])
+    async def get_receipt(self, tx_hash: str, **kw) -> Optional[dict]:
+        return await self.call("eth_getTransactionReceipt", [tx_hash], **kw)
 
 
 # ---------------------------------------------------------- live history
@@ -507,7 +635,10 @@ class BnbScanHistoryClient:
         base_url: str = BNBSCAN_API_URL,
         transport: Optional[HistoryTransport] = None,
         request_timeout: float = 8.0,
-        page_size: int = 100,
+        # 1000/page live test me chala (27 Dec 2026): busy wallet par
+        # page kam lagte hain, aam dost ke wallet par wahi ek page
+        # aata hai, payload utna hi rehta hai.
+        page_size: int = 1000,
         max_pages: int = 20,
     ) -> None:
         self.base_url = (base_url or BNBSCAN_API_URL).rstrip("/")
@@ -516,6 +647,11 @@ class BnbScanHistoryClient:
         self.page_size = max(1, int(page_size))
         self.max_pages = max(1, int(max_pages))
         self._client = None  # shared httpx.AsyncClient, lazily created
+        # Coverage (index ke sabse purane block ka samay) cache:
+        # /end par 5 dosto ka scan parallel chalta hai aur sab ek hi
+        # block ka samay mangte the — ab ek request, baaki cache se.
+        self._coverage_cache: dict[int, tuple[float, int]] = {}
+        self._coverage_lock = asyncio.Lock()
 
     async def _default_transport(self, url: str, params: dict) -> Any:
         import httpx  # lazy, BscRpc ki tarah
@@ -525,8 +661,9 @@ class BnbScanHistoryClient:
                 timeout=self.request_timeout, trust_env=False,
                 headers={"User-Agent": "telegram-balance-bot/1.0",
                          "Accept": "application/json"},
-                limits=httpx.Limits(max_connections=10,
-                                    max_keepalive_connections=5))
+                limits=httpx.Limits(max_connections=20,
+                                    max_keepalive_connections=20,
+                                    keepalive_expiry=120.0))
         resp = await self._client.get(url, params=params)
         if resp.status_code == 429 or resp.status_code >= 500:
             raise LiveHistoryError(
@@ -633,9 +770,34 @@ class BnbScanHistoryClient:
         raise LiveHistoryError(
             "too many transactions in the last 24 hours to settle safely")
 
+    async def warm_up(self) -> None:
+        """Pool garam karo bot shuru hote hi — pehle /today par TLS
+        handshake na lage. Fail ho to chup."""
+        try:
+            await asyncio.wait_for(self._send(self.base_url, {}),
+                                   timeout=3.0)
+        except Exception:
+            pass
+
     async def _indexed_from_epoch(self, block_number: int,
                                   deadline: float) -> int:
-        """Index ke sabse purane block ka samay — coverage ka saboot."""
+        """Index ke sabse purane block ka samay — coverage ka saboot.
+        Cache (10 min) + lock ke saath: /end ke parallel scan ek hi
+        request karte hain, paanch nahi."""
+        cached = self._coverage_cache.get(block_number)
+        if cached and time.monotonic() - cached[0] < 600:
+            return cached[1]
+        async with self._coverage_lock:
+            cached = self._coverage_cache.get(block_number)
+            if cached and time.monotonic() - cached[0] < 600:
+                return cached[1]
+            epoch = await self._indexed_from_epoch_live(
+                block_number, deadline)
+            self._coverage_cache[block_number] = (time.monotonic(), epoch)
+            return epoch
+
+    async def _indexed_from_epoch_live(self, block_number: int,
+                                       deadline: float) -> int:
         origin = self.base_url[:-len("/api")] \
             if self.base_url.endswith("/api") else self.base_url
         data = await self._get(
