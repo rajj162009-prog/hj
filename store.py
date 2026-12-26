@@ -127,6 +127,13 @@ class Store:
                  pg_connect: Optional[Callable] = None) -> None:
         self._lock = threading.Lock()
         self._pg_connect = pg_connect
+        # Speed cache: bot 4-6 dosto ka hai aur ek hi process likhta
+        # hai, isliye users aur state memory me rakho — har command/
+        # poll par Supabase ka round-trip (50-300 ms, event loop
+        # block karke) nahi lagega. Link/unlink/touch/session par
+        # cache saath-saath update hota hai, purana data kabhi nahi.
+        self._users_cache: Optional[list[dict]] = None
+        self._state_cache: dict[str, Optional[str]] = {}
         self._database_url = normalize_database_url(database_url) \
             if database_url and database_url.strip() else None
         self.backend = "postgres" if self._database_url else "sqlite"
@@ -180,6 +187,13 @@ class Store:
 
     # ---------------------------------------------------------------- users
 
+    def _users_locked(self) -> list[dict]:
+        """Users cache se, pehli baar DB se. Caller lock rakhe."""
+        if self._users_cache is None:
+            rows = self._execute("SELECT * FROM users").fetchall()
+            self._users_cache = [dict(r) for r in rows]
+        return self._users_cache
+
     def link(self, telegram_id: int, username: Optional[str],
              address: str, group_id: Optional[int]) -> str:
         """Link (or re-link) an address. Returns 'linked' | 'updated' | 'taken'."""
@@ -206,55 +220,79 @@ class Store:
                  address, group_id, int(time.time())),
             )
             self._conn.commit()
+            self._users_cache = None  # agla read DB se taaza layega
             return "updated" if existing else "linked"
 
     def unlink(self, telegram_id: int) -> bool:
         with self._lock:
             cur = self._execute(
                 "DELETE FROM users WHERE telegram_id = ?", (telegram_id,))
+            # Address gaya to chalu hisaab session bhi saaf — purane
+            # wallet ka session naye link par galti se na lage.
+            self._execute(
+                "DELETE FROM state WHERE key = ?",
+                (self._session_key(telegram_id),))
             self._conn.commit()
+            self._users_cache = None
+            self._state_cache[self._session_key(telegram_id)] = None
             return cur.rowcount > 0
 
     def touch_username(self, telegram_id: int, username: Optional[str]) -> None:
-        """Keep the stored @username fresh (users rename themselves)."""
+        """Keep the stored @username fresh (users rename themselves).
+
+        Speed: username wahi purana ho to DB ko haath hi mat lagao —
+        pehle har command par UPDATE + commit ka Supabase round-trip
+        placeholder se pehle lagta tha."""
         if not username:
             return
         with self._lock:
+            if self._users_cache is not None:
+                for user in self._users_cache:
+                    if user["telegram_id"] == telegram_id:
+                        if user.get("username") == username:
+                            return  # kuch badla hi nahi
+                        break
             self._execute(
                 "UPDATE users SET username = ?, username_lower = ? WHERE telegram_id = ?",
                 (username, username.lower(), telegram_id),
             )
             self._conn.commit()
+            if self._users_cache is not None:
+                for user in self._users_cache:
+                    if user["telegram_id"] == telegram_id:
+                        user["username"] = username
+                        user["username_lower"] = username.lower()
 
     def get_by_id(self, telegram_id: int) -> Optional[dict]:
         with self._lock:
-            row = self._execute(
-                "SELECT * FROM users WHERE telegram_id = ?", (telegram_id,)).fetchone()
-            return self._dict(row)
+            for user in self._users_locked():
+                if user["telegram_id"] == telegram_id:
+                    return dict(user)
+            return None
 
     def get_by_username(self, username: str) -> Optional[dict]:
+        wanted = username.lstrip("@").lower()
         with self._lock:
-            row = self._execute(
-                "SELECT * FROM users WHERE username_lower = ?",
-                (username.lstrip("@").lower(),)).fetchone()
-            return self._dict(row)
+            for user in self._users_locked():
+                if (user.get("username_lower") or "") == wanted:
+                    return dict(user)
+            return None
 
     def get_by_address(self, address: str) -> Optional[dict]:
         with self._lock:
-            row = self._execute(
-                "SELECT * FROM users WHERE address = ?", (address,)).fetchone()
-            return self._dict(row)
+            for user in self._users_locked():
+                if user["address"] == address:
+                    return dict(user)
+            return None
 
     def all_users(self) -> list[dict]:
         with self._lock:
-            rows = self._execute("SELECT * FROM users").fetchall()
-            return [dict(r) for r in rows]
+            return [dict(u) for u in self._users_locked()]
 
     def users_in_group(self, group_id: int) -> list[dict]:
         with self._lock:
-            rows = self._execute(
-                "SELECT * FROM users WHERE group_id = ?", (group_id,)).fetchall()
-            return [dict(r) for r in rows]
+            return [dict(u) for u in self._users_locked()
+                    if u.get("group_id") == group_id]
 
     # --------------------------------------------------------- transactions
 
@@ -314,6 +352,22 @@ class Store:
                 (address, address),
             ).fetchall()
         return sum(1 for r in rows if self._visible_tx(r))
+
+    def tx_page_and_count(self, address: str, limit: int = 5,
+                          offset: int = 0) -> tuple[list[dict], int]:
+        """Previous Transactions ka page + kul count, EK query me
+        (pehle count aur page ke liye poori list do baar aati thi)."""
+        with self._lock:
+            rows = self._execute(
+                """
+                SELECT * FROM observed_txs
+                WHERE from_addr = ? OR to_addr = ?
+                ORDER BY block_number DESC, id DESC
+                """,
+                (address, address),
+            ).fetchall()
+        visible = [dict(r) for r in rows if self._visible_tx(r)]
+        return visible[offset:offset + limit], len(visible)
 
     def transfer_totals(self, since_epoch: Optional[int] = None) -> list[dict]:
         """/calculate ke liye: har (sender, receiver, token) jodi ka kul
@@ -381,6 +435,14 @@ class Store:
         aadhi-raat ka epoch bot bhejta hai)."""
         return self._history_rows(since_epoch)[offset:offset + limit]
 
+    def history_page_and_count(self, since_epoch: Optional[int] = None,
+                               limit: int = 20, offset: int = 0,
+                               ) -> tuple[list[dict], int]:
+        """/history ka page + kul count EK query me (pehle do baar
+        poori list aati thi — count ke liye alag, page ke liye alag)."""
+        rows = self._history_rows(since_epoch)
+        return rows[offset:offset + limit], len(rows)
+
     def profile_stats(self, address: str) -> dict:
         """/profile card ke stats: visible (0.01+) transactions ka
         count, token-wise total volume (raw), aur sabse badi
@@ -418,17 +480,92 @@ class Store:
 
     # ---------------------------------------------------------------- state
 
+    def _get_state_locked(self, key: str) -> Optional[str]:
+        if key in self._state_cache:
+            return self._state_cache[key]
+        row = self._execute(
+            "SELECT value FROM state WHERE key = ?", (key,)).fetchone()
+        value = row["value"] if row else None
+        self._state_cache[key] = value
+        return value
+
+    def _set_state_locked(self, key: str, value: str,
+                          commit: bool = True) -> None:
+        self._execute(
+            "INSERT INTO state (key, value) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (key, value),
+        )
+        if commit:
+            self._conn.commit()
+        self._state_cache[key] = value
+
     def get_state(self, key: str) -> Optional[str]:
         with self._lock:
-            row = self._execute(
-                "SELECT value FROM state WHERE key = ?", (key,)).fetchone()
-            return row["value"] if row else None
+            return self._get_state_locked(key)
 
-    def set_state(self, key: str, value: str) -> None:
+    def set_state(self, key: str, value: str,
+                  commit: bool = True) -> None:
+        """commit=False tracker cursor ke liye: har poll par Postgres
+        commit ka round-trip bachta hai; crash par block dobara
+        process hoga lekin dedupe notification dobara nahi bhejega.
+        Agli commit wali query ke saath ye bhi save ho jata hai."""
         with self._lock:
+            self._set_state_locked(key, value, commit=commit)
+
+    # ------------------------------------------------------- hisaab session
+    # /start se /end tak ka session: har user ka apna alag, shuru ka
+    # samay (epoch) state table me save rehta hai — DATABASE_URL
+    # (Postgres) par redeploy/restart ke baad bhi session nahi udta.
+
+    @staticmethod
+    def _session_key(telegram_id: int) -> str:
+        return f"session:{int(telegram_id)}"
+
+    def get_session(self, telegram_id: int) -> Optional[int]:
+        """Chalu session ka shuru samay (epoch), ya None."""
+        with self._lock:
+            value = self._get_state_locked(
+                self._session_key(telegram_id))
+        if value is None:
+            return None
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return None
+
+    def start_session(self, telegram_id: int,
+                      now_epoch: Optional[int] = None) -> tuple[int, bool]:
+        """Session shuru karo. Pehle se chalu ho to purana samay hi
+        rehta hai (galti se dobara /start dabane par reset nahi).
+        Returns (shuru_samay, naya_bana_ya_nahi)."""
+        with self._lock:
+            value = self._get_state_locked(
+                self._session_key(telegram_id))
+            if value is not None:
+                try:
+                    return int(value), False
+                except (TypeError, ValueError):
+                    pass  # kharab value — neeche nayi likh do
+            started = int(now_epoch if now_epoch is not None
+                          else time.time())
+            self._set_state_locked(
+                self._session_key(telegram_id), str(started))
+            return started, True
+
+    def end_session(self, telegram_id: int) -> Optional[int]:
+        """Session band karo; shuru samay lautao, session na ho to None."""
+        with self._lock:
+            value = self._get_state_locked(
+                self._session_key(telegram_id))
+            if value is None:
+                return None
             self._execute(
-                "INSERT INTO state (key, value) VALUES (?, ?) "
-                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                (key, value),
-            )
+                "DELETE FROM state WHERE key = ?",
+                (self._session_key(telegram_id),))
             self._conn.commit()
+            self._state_cache[self._session_key(telegram_id)] = None
+            try:
+                return int(value)
+            except (TypeError, ValueError):
+                return None
