@@ -206,19 +206,9 @@ def parse_hex_int(value: Any) -> int:
 
 # ---------------------------------------------------------------- RPC client
 
-# A transport posts one JSON-RPC payload to a URL and returns the decoded JSON.
-Transport = Callable[[str, dict], Awaitable[dict]]
-
-
-async def _httpx_transport(url: str, payload: dict) -> dict:
-    import httpx  # lazy: core logic/tests do not need httpx installed
-
-    # trust_env=False: a stray HTTP_PROXY in the host env must not break RPC.
-    # Timeout chhota rakho: hang hua endpoint user ko der tak na rokhe.
-    async with httpx.AsyncClient(timeout=8.0, trust_env=False) as client:
-        resp = await client.post(url, json=payload)
-        resp.raise_for_status()
-        return resp.json()
+# A transport posts one JSON-RPC payload (dict, or list for a batch
+# request) to a URL and returns the decoded JSON.
+Transport = Callable[[str, Any], Awaitable[Any]]
 
 
 class BscRpc:
@@ -231,10 +221,38 @@ class BscRpc:
         request_timeout: float = 8.0,
     ) -> None:
         self.urls = urls or list(DEFAULT_RPC_URLS)
-        self._transport = transport or _httpx_transport
+        self._transport = transport  # None = shared httpx client (neeche)
         self.request_timeout = request_timeout
         self._ids = itertools.count(1)
         self._preferred = 0  # index of last endpoint that worked
+        self._client = None  # shared httpx.AsyncClient, lazily created
+
+    async def _default_transport(self, url: str, payload: Any) -> Any:
+        import httpx  # lazy: core logic/tests do not need httpx installed
+
+        if self._client is None:
+            # Ek hi client reuse karo: har call par naya TLS handshake
+            # balance ko slow karta tha. trust_env=False: a stray
+            # HTTP_PROXY in the host env must not break RPC.
+            self._client = httpx.AsyncClient(
+                timeout=8.0, trust_env=False,
+                limits=httpx.Limits(max_connections=20,
+                                    max_keepalive_connections=10))
+        resp = await self._client.post(url, json=payload)
+        resp.raise_for_status()
+        return resp.json()
+
+    def _send(self, url: str, payload: Any) -> Awaitable[Any]:
+        if self._transport is not None:
+            return self._transport(url, payload)
+        return self._default_transport(url, payload)
+
+    def _endpoint_order(self, max_endpoints: Optional[int]) -> list[int]:
+        order = (list(range(self._preferred, len(self.urls)))
+                 + list(range(self._preferred)))
+        if max_endpoints is not None:
+            order = order[:max_endpoints]
+        return order
 
     async def call(self, method: str, params: list,
                    timeout: Optional[float] = None,
@@ -247,16 +265,13 @@ class BscRpc:
         }
         per_endpoint = timeout if timeout is not None else self.request_timeout
         errors: list[str] = []
-        order = list(range(self._preferred, len(self.urls))) + list(range(self._preferred))
-        if max_endpoints is not None:
-            order = order[:max_endpoints]
-        for idx in order:
+        for idx in self._endpoint_order(max_endpoints):
             url = self.urls[idx]
             try:
                 # wait_for: custom transport bhi hang ho to yahin ruk jaye,
                 # har endpoint par zyada se zyada per_endpoint seconds.
                 data = await asyncio.wait_for(
-                    self._transport(url, payload), timeout=per_endpoint)
+                    self._send(url, payload), timeout=per_endpoint)
             except Exception as exc:  # network error, timeout, HTTP error
                 errors.append(f"{url}: {exc}")
                 continue
@@ -290,15 +305,74 @@ class BscRpc:
         )
         return parse_hex_int(result) if result and result != "0x" else 0
 
-    async def balances(self, address: str) -> dict[str, int]:
-        """BNB + every configured token, fetched concurrently.
+    async def _batch_call(self, requests: list[tuple[str, list]],
+                          timeout: float = 3.0,
+                          max_endpoints: int = 2) -> list:
+        """Kai JSON-RPC calls ek hi HTTP request (batch) me bhejo.
 
-        Teeno calls parallel jaati hain. Har endpoint ko 5 sec aur zyada
-        se zyada 3 endpoints — sab hang ho jayein tab bhi ~15 sec me
-        RpcError aa jata hai, user hamesha ke liye atka nahi rehta.
+        Teeno balance ek round-trip me aa jate hain — sabse tez rasta.
+        Endpoint batch support na kare ya fail ho to RpcError, caller
+        parallel individual calls par gir jata hai.
         """
-        kw = {"timeout": 5.0, "max_endpoints": 3}
+        ids = [next(self._ids) for _ in requests]
+        payload = [{"jsonrpc": "2.0", "id": req_id, "method": method,
+                    "params": params}
+                   for req_id, (method, params) in zip(ids, requests)]
+        errors: list[str] = []
+        for idx in self._endpoint_order(max_endpoints):
+            url = self.urls[idx]
+            try:
+                data = await asyncio.wait_for(
+                    self._send(url, payload), timeout=timeout)
+            except Exception as exc:  # network error, timeout, HTTP error
+                errors.append(f"{url}: {exc}")
+                continue
+            if not isinstance(data, list):
+                errors.append(f"{url}: batch not supported")
+                continue
+            by_id = {item.get("id"): item for item in data
+                     if isinstance(item, dict)}
+            results = []
+            for req_id in ids:
+                item = by_id.get(req_id)
+                if item is None or item.get("error"):
+                    err = (item or {}).get("error")
+                    msg = (err.get("message", str(err))
+                           if isinstance(err, dict) else str(err))
+                    errors.append(f"{url}: {msg}")
+                    results = None
+                    break
+                results.append(item.get("result"))
+            if results is not None:
+                self._preferred = idx
+                return results
+        raise RpcError("Batch RPC failed. " + " | ".join(errors[-3:]))
+
+    async def balances(self, address: str) -> dict[str, int]:
+        """BNB + every configured token, as fast as possible.
+
+        Pehle ek batch request (ek round-trip, 3 sec timeout, zyada se
+        zyada 2 endpoints). Batch fail ho to teeno calls parallel
+        individual requests me. Aam haal me balance 1-2 sec me aa jata
+        hai; sab kuch hang ho tab bhi ~12 sec me saaf RpcError.
+        """
         names = [NATIVE_SYMBOL] + list(TOKENS)
+        requests: list[tuple[str, list]] = [
+            ("eth_getBalance", [address, "latest"])]
+        for token in TOKENS.values():
+            data = BALANCE_OF_SELECTOR + address[2:].lower().rjust(64, "0")
+            requests.append(("eth_call",
+                             [{"to": token["address"], "data": data},
+                              "latest"]))
+        try:
+            results = await self._batch_call(requests)
+            values = [parse_hex_int(results[0])] + [
+                parse_hex_int(r) if r and r != "0x" else 0
+                for r in results[1:]]
+            return dict(zip(names, values))
+        except RpcError:
+            pass  # neeche parallel individual calls
+        kw = {"timeout": 3.0, "max_endpoints": 2}
         coros = [self.get_balance(address, **kw)] + [
             self.token_balance(t["address"], address, **kw)
             for t in TOKENS.values()
