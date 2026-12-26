@@ -381,6 +381,41 @@ class Store:
         aadhi-raat ka epoch bot bhejta hai)."""
         return self._history_rows(since_epoch)[offset:offset + limit]
 
+    def profile_stats(self, address: str) -> dict:
+        """/profile card ke stats: visible (0.01+) transactions ka
+        count, token-wise total volume (raw), aur sabse badi
+        transaction. Highest normalized amount par chuni jati hai
+        (decimals hata kar), taaki alag token bhi sahi tulna ho.
+        Koi transaction na ho to highest None."""
+        from decimal import Decimal
+
+        with self._lock:
+            rows = self._execute(
+                "SELECT * FROM observed_txs "
+                "WHERE from_addr = ? OR to_addr = ?",
+                (address, address)).fetchall()
+        visible = [dict(r) for r in rows if self._visible_tx(r)]
+        volume: dict[str, int] = {}
+        highest = None
+        highest_value = None
+        for tx in visible:
+            symbol = tx["token_symbol"]
+            amount = int(tx["amount_wei"])
+            volume[symbol] = volume.get(symbol, 0) + amount
+            decimals = 18
+            try:
+                from bsc import NATIVE_DECIMALS, TOKENS
+                decimals = NATIVE_DECIMALS if symbol == "BNB" \
+                    else TOKENS[symbol]["decimals"]
+            except Exception:
+                pass
+            value = Decimal(amount) / (Decimal(10) ** decimals)
+            if highest_value is None or value > highest_value:
+                highest_value = value
+                highest = tx
+        return {"tx_count": len(visible), "volume_by_token": volume,
+                "highest": highest}
+
     # ---------------------------------------------------------------- state
 
     def get_state(self, key: str) -> Optional[str]:
