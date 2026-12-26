@@ -119,8 +119,13 @@ def plain_text(html_text: str) -> str:
     character me badal deta hai.
     """
     text = re.sub(r'<a href="([^"]+)">([^<]*)</a>', r"\2 (\1)", html_text)
+    # Blockquote quote-block hai — plain me bhi alag line par rakho,
+    # warna title aur list ki pehli line jud jayengi.
+    text = re.sub(r"<blockquote[^>]*>", "\n", text)
+    text = text.replace("</blockquote>", "\n")
     text = re.sub(r"</?[a-zA-Z][^>]*>", "", text)
-    return html.unescape(text)
+    text = html.unescape(text)
+    return re.sub(r"\n{3,}", "\n\n", text).strip()
 
 
 def _is_parse_error(exc: Exception) -> bool:
@@ -191,14 +196,15 @@ def format_balances(title: str, address: str, balances: dict[str, int]) -> str:
     # Clean aur chhota: naam + teen line, bas. format_amount dust
     # balance par "<0.000001" deta hai — escape na karo to "<" HTML
     # tag ban ke parse tod deta hai (live bug).
-    lines = [title]
-    lines.append(
-        f"BNB: {html.escape(format_amount(balances['BNB'], NATIVE_DECIMALS))}")
+    # Design (Raj, 27 Dec): title bold, balance lines quote block me
+    # poori bold — group me ek nazar me saaf dikhe.
+    lines = [f"<b>BNB: "
+             f"{html.escape(format_amount(balances['BNB'], NATIVE_DECIMALS))}</b>"]
     for symbol, token in TOKENS.items():
         lines.append(
-            f"{html.escape(symbol)}: "
-            f"{html.escape(format_amount(balances[symbol], token['decimals']))}")
-    return "\n".join(lines)
+            f"<b>{html.escape(symbol)}: "
+            f"{html.escape(format_amount(balances[symbol], token['decimals']))}</b>")
+    return title + "\n<blockquote>" + "\n".join(lines) + "</blockquote>"
 
 
 async def show_balance(update: Update, user_row: dict,
@@ -206,22 +212,22 @@ async def show_balance(update: Update, user_row: dict,
     address = user_row["address"]
     # Turant placeholder: RPC slow ho tab bhi user ko pata chale bot
     # kaam kar raha hai, khaali chuppi kabhi na ho.
-    placeholder = await reply(update, "⏳ Fetching balance…")
+    placeholder = await reply(update, "⏳ <b>Fetching balance…</b>")
     try:
         balances = await rpc.balances(address)
     except RpcError:
         await edit_or_reply(update, placeholder,
-                            "⚠️ The BSC network is not responding right now. "
-                            "Please try again in a minute.")
+                            "⚠️ <b>The BSC network is not responding right now.</b>\n"
+                            "<i>Please try again in a minute.</i>")
         return
     except Exception:
         log.exception("balance laane me unexpected error")
         await edit_or_reply(update, placeholder,
-                            "⚠️ Something went wrong. "
-                            "Please try again in a little while.")
+                            "⚠️ <b>Something went wrong.</b>\n"
+                            "<i>Please try again in a little while.</i>")
         return
     if title is None:
-        title = f"💰 <b>{display_name(user_row, address)}</b>"
+        title = f"💰 {display_name(user_row, address)}"
     await edit_or_reply(update, placeholder,
                         format_balances(title, address, balances),
                         keyboard=balance_keyboard(user_row["telegram_id"], address))
@@ -242,8 +248,9 @@ def _row_or_error(telegram_id: int, name: Optional[str] = None):
     if row:
         return row, None
     who = f"{html.escape(name)} " if name else "That user "
-    return None, (f"{who}hasn't linked an address yet. "
-                  f"Ask them to send: <code>/link 0x...</code>")
+    return None, (f"<b>{who}hasn't linked an address yet.</b>\n"
+                  f"<blockquote>Ask them to send: "
+                  f"<code>/link 0x...</code></blockquote>")
 
 
 def resolve_balance_target(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -265,10 +272,11 @@ def resolve_balance_target(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if reply_msg is not None:
         target = getattr(reply_msg, "from_user", None)
         if target is None:
-            return None, ("I can't see who you replied to. "
-                          "Use <code>/balance @username</code> instead.")
+            return None, ("<b>I can't see who you replied to.</b>\n"
+                          "<blockquote>Use <code>/balance @username</code> "
+                          "instead.</blockquote>")
         if target.is_bot:
-            return None, "Bots don't have a balance 😄 Reply to a member's message instead."
+            return None, "<b>Bots don't have a balance 😄</b>\n<blockquote>Reply to a member's message instead.</blockquote>"
         name = f"@{target.username}" if target.username else target.first_name
         return _row_or_error(target.id, name)
 
@@ -286,7 +294,7 @@ def resolve_balance_target(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if entity.type == "text_mention" and getattr(entity, "user", None):
             target = entity.user
             if target.is_bot:
-                return None, "Bots don't have a balance 😄"
+                return None, "<b>Bots don't have a balance 😄</b>"
             name = (f"@{target.username}" if target.username
                     else target.first_name)
             return _row_or_error(target.id, name)
@@ -296,8 +304,9 @@ def resolve_balance_target(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 continue  # bot ka apna tag, target nahi hai
             row = store.get_by_username(mentioned)
             if not row:
-                return None, (f"{html.escape(mentioned)} hasn't linked "
-                              f"an address yet (or the username is wrong).")
+                return None, (f"<b>{html.escape(mentioned)} hasn't linked "
+                              f"an address yet</b> <i>(or the username is "
+                              f"wrong).</i>")
             return row, None
 
     # 3) Command args: @username, bare username, ya direct 0x address.
@@ -311,26 +320,29 @@ def resolve_balance_target(update: Update, context: ContextTypes.DEFAULT_TYPE):
             row = store.get_by_username(arg)
             if not row:
                 shown = arg if arg.startswith("@") else f"@{arg}"
-                return None, (f"{html.escape(shown)} hasn't linked an "
-                              f"address yet (or the username is wrong).")
+                return None, (f"<b>{html.escape(shown)} hasn't linked an "
+                              f"address yet</b> <i>(or the username is "
+                              f"wrong).</i>")
             return row, None
         if arg.lower().startswith("0x"):
             try:
                 address = validate_address(arg)
             except InvalidAddress as exc:
-                return None, f"⚠️ {html.escape(str(exc))}"
+                return None, f"⚠️ <b>{html.escape(str(exc))}</b>"
             row = store.get_by_address(address) or {
                 "telegram_id": sender.id, "username": None, "address": address}
             return row, None
-        return None, ("I didn't understand that. Use <code>/balance</code>, "
-                      "reply to a member with <code>/balance</code>, or "
-                      "<code>/balance @username</code>.")
+        return None, ("<b>I didn't understand that.</b>\n"
+                      "<blockquote>Use <code>/balance</code>, reply to a "
+                      "member with <code>/balance</code>, or "
+                      "<code>/balance @username</code>.</blockquote>")
 
     # 4) Kuch nahi diya: sender ka apna balance.
     row = store.get_by_id(sender.id)
     if not row:
-        return None, ("You have not linked an address yet. Send this first:\n"
-                      "<code>/link 0xYourBEP20Address</code>")
+        return None, ("<b>You have not linked an address yet.</b>\n"
+                      "<blockquote>Send this first:\n"
+                      "<code>/link 0xYourBEP20Address</code></blockquote>")
     return row, None
 
 
@@ -338,63 +350,69 @@ def resolve_balance_target(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await reply(update,
-                "👋 <b>Balance Bot is ready!</b>\n\n"
-                "• <code>/link 0x...</code> — connect your BEP20 address\n"
-                "• <code>/balance</code> — your balance\n"
-                "• <b>Reply</b> to someone's message with <code>/balance</code> — their balance\n"
-                "• <code>/balance @username</code> — that user's balance\n"
-                "• <code>/housebalance</code> — total balance of the group\n"
-                "• <code>/track 0x...</code> — check any wallet's balance\n"
-                "• <code>/calculate</code> — who sent how much to whom, totals only (Lifetime / Today)\n"
-                "• <code>/history</code> — every transaction, one by one (Today / Lifetime)\n"
-                "• <code>/unlink</code> — remove your address\n\n"
-                "Whenever money moves in or out of a linked address, "
-                "a notification will appear in the group automatically. 🔔")
+                "👋 <b>Balance Bot is ready!</b>\n"
+                "<blockquote expandable>"
+                "• <code>/link 0x...</code> — <b>connect your BEP20 address</b>\n"
+                "• <code>/balance</code> — <b>your balance</b>\n"
+                "• <b>Reply</b> to someone's message with <code>/balance</code> — <b>their balance</b>\n"
+                "• <code>/balance @username</code> — <b>that user's balance</b>\n"
+                "• <code>/housebalance</code> — <b>total balance of the group</b>\n"
+                "• <code>/track 0x...</code> — <b>check any wallet's balance</b>\n"
+                "• <code>/calculate</code> — <b>who sent how much to whom, totals only (Lifetime / Today)</b>\n"
+                "• <code>/history</code> — <b>every transaction, one by one (Today / Lifetime)</b>\n"
+                "• <code>/unlink</code> — <b>remove your address</b>"
+                "</blockquote>\n"
+                "<i>Whenever money moves in or out of a linked address, "
+                "a notification will appear in the group automatically.</i> 🔔")
 
 
 async def cmd_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
     store.touch_username(user.id, user.username)
     if not context.args:
-        await reply(update, "Please include your address, like this:\n<code>/link 0x1234...abcd</code>")
+        await reply(update, "<b>Please include your address, like this:</b>\n"
+                            "<blockquote><code>/link 0x1234...abcd</code></blockquote>")
         return
     try:
         address = validate_address(context.args[0])
     except InvalidAddress as exc:
-        await reply(update, f"⚠️ {html.escape(str(exc))}")
+        await reply(update, f"⚠️ <b>{html.escape(str(exc))}</b>")
         return
     group_id = update.effective_chat.id if is_group(update) else GROUP_ID
     result = store.link(user.id, user.username, address, group_id)
     if result == "taken":
-        await reply(update, "⚠️ This address is already linked to another member. "
-                            "Please link your own address.")
+        await reply(update, "⚠️ <b>This address is already linked to another "
+                            "member.</b>\n<blockquote>Please link your own "
+                            "address.</blockquote>")
         return
     verb = "updated" if result == "updated" else "linked"
     await reply(update,
                 f"✅ {display_name({'username': user.username, 'telegram_id': user.id}, address)}"
-                f"'s address is now {verb}!\n<code>{html.escape(address)}</code>\n\n"
-                f"Use <code>/balance</code> to check your balance. Whenever a "
-                f"transaction happens on this address, a notification will "
-                f"appear in the group. 🔔"
+                f"<b>'s address is now {verb}!</b>\n"
+                f"<blockquote><code>{html.escape(address)}</code></blockquote>\n"
+                f"<b>Use</b> <code>/balance</code> <b>to check your balance.</b> "
+                f"<i>Whenever a transaction happens on this address, a "
+                f"notification will appear in the group.</i> 🔔"
                 + ("" if group_id else
-                   "\n\n⚠️ You linked in a private chat and GROUP_ID is not "
-                   "set — to get notifications, run /link in the group or "
-                   "set GROUP_ID in .env."))
+                   "\n\n⚠️ <b>You linked in a private chat and GROUP_ID is "
+                   "not set</b> — <i>to get notifications, run "
+                   "<code>/link</code> in the group or set GROUP_ID in "
+                   ".env.</i>"))
 
 
 async def cmd_unlink(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if store.unlink(update.effective_user.id):
-        await reply(update, "🗑️ Address unlinked. Tracking stopped.")
+        await reply(update, "🗑️ <b>Address unlinked. Tracking stopped.</b>")
     else:
-        await reply(update, "You don't have any address linked.")
+        await reply(update, "<b>You don't have any address linked.</b>")
 
 
 async def cmd_balance(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
     store.touch_username(user.id, user.username)
     if on_cooldown(user.id):
-        await reply(update, "⏳ Please wait a few seconds and try again — "
-                            "fetching the balance takes a moment.")
+        await reply(update, "⏳ <b>Please wait a few seconds and try again</b> — "
+                            "<i>fetching the balance takes a moment.</i>")
         return
     row, error = resolve_balance_target(update, context)
     if error:
@@ -411,28 +429,28 @@ async def cmd_track(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     store.touch_username(user.id, user.username)
     if not context.args:
         await reply(update,
-                    "Please include a wallet address, like this:\n"
-                    "<code>/track 0x1234...abcd</code>")
+                    "<b>Please include a wallet address, like this:</b>\n"
+                    "<blockquote><code>/track 0x1234...abcd</code></blockquote>")
         return
     try:
         address = validate_address(context.args[0])
     except InvalidAddress as exc:
-        await reply(update, f"⚠️ {html.escape(str(exc))}")
+        await reply(update, f"⚠️ <b>{html.escape(str(exc))}</b>")
         return
     if on_cooldown(user.id):
-        await reply(update, "⏳ Please wait a few seconds and try again — "
-                            "fetching the balance takes a moment.")
+        await reply(update, "⏳ <b>Please wait a few seconds and try again</b> — "
+                            "<i>fetching the balance takes a moment.</i>")
         return
     # Address kisi linked member ka hai to uska naam dikhao, warna
     # sirf short address. Row sirf dikhane ke liye hai, save nahi hota.
     linked = store.get_by_address(address)
     short = html.escape(short_address(address))
     if linked and linked.get("username"):
-        title = (f"💰 <b>{display_name(linked, address)}</b> · "
+        title = (f"💰 {display_name(linked, address)} · "
                  f"<code>{short}</code>")
         row = linked
     else:
-        title = f"💰 <b><code>{short}</code></b>"
+        title = f"💰 <code>{short}</code>"
         row = linked or {"telegram_id": 0, "username": None,
                          "address": address}
     await show_balance(update, row, title=title)
@@ -440,18 +458,19 @@ async def cmd_track(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 async def cmd_housebalance(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_group(update):
-        await reply(update, "🏠 <code>/housebalance</code> works in a group.")
+        await reply(update, "🏠 <code>/housebalance</code> <b>works in a group.</b>")
         return
     if on_cooldown(update.effective_user.id, seconds=5):
-        await reply(update, "⏳ Please wait a few seconds and try again — "
-                            "fetching the house balance takes a moment.")
+        await reply(update, "⏳ <b>Please wait a few seconds and try again</b> — "
+                            "<i>fetching the house balance takes a moment.</i>")
         return
     users = store.users_in_group(update.effective_chat.id)
     if not users:
-        await reply(update, "🏠 Nobody in this group has linked an address yet. "
-                            "Start with <code>/link 0x...</code>.")
+        await reply(update, "🏠 <b>Nobody in this group has linked an "
+                            "address yet.</b>\n<blockquote>Start with "
+                            "<code>/link 0x...</code>.</blockquote>")
         return
-    placeholder = await reply(update, "⏳ Fetching house balance…")
+    placeholder = await reply(update, "⏳ <b>Fetching house balance…</b>")
     semaphore = asyncio.Semaphore(5)
 
     async def fetch(row):
@@ -462,25 +481,27 @@ async def cmd_housebalance(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         all_balances = await asyncio.gather(*(fetch(u) for u in users))
     except RpcError:
         await edit_or_reply(update, placeholder,
-                            "⚠️ The BSC network is not responding right now. "
-                            "Please try again in a minute.")
+                            "⚠️ <b>The BSC network is not responding right now.</b>\n"
+                            "<i>Please try again in a minute.</i>")
         return
     except Exception:
         log.exception("house balance laane me unexpected error")
         await edit_or_reply(update, placeholder,
-                            "⚠️ Something went wrong. "
-                            "Please try again in a little while.")
+                            "⚠️ <b>Something went wrong.</b>\n"
+                            "<i>Please try again in a little while.</i>")
         return
     totals = {name: sum(b[name] for b in all_balances)
               for name in ["BNB"] + list(TOKENS)}
-    lines = [f"🏠 <b>House Balance</b> ({len(users)} linked)"]
-    lines.append(
-        f"BNB: {html.escape(format_amount(totals['BNB'], NATIVE_DECIMALS))}")
+    lines = [f"<b>BNB: "
+             f"{html.escape(format_amount(totals['BNB'], NATIVE_DECIMALS))}</b>"]
     for symbol, token in TOKENS.items():
         lines.append(
-            f"{html.escape(symbol)}: "
-            f"{html.escape(format_amount(totals[symbol], token['decimals']))}")
-    await edit_or_reply(update, placeholder, "\n".join(lines))
+            f"<b>{html.escape(symbol)}: "
+            f"{html.escape(format_amount(totals[symbol], token['decimals']))}</b>")
+    await edit_or_reply(
+        update, placeholder,
+        f"🏠 <b>House Balance</b> <i>({len(users)} linked)</i>\n"
+        "<blockquote>" + "\n".join(lines) + "</blockquote>")
 
 
 # ------------------------------------------------------- calculate / history
@@ -508,13 +529,15 @@ def _period_label(period: str) -> str:
 
 CALC_MENU_TEXT = ("🧮 <b>Transfer Totals</b>\n"
                   f"{_SEPARATOR}\n"
-                  "Who sent how much to whom — totals only.\n"
-                  "Choose a period:")
+                  "<blockquote><b>Who sent how much to whom — totals "
+                  "only.</b></blockquote>\n"
+                  "<b>Choose a period:</b>")
 
 HISTORY_MENU_TEXT = ("🧾 <b>Transaction History</b>\n"
                      f"{_SEPARATOR}\n"
-                     "Every transaction, one by one.\n"
-                     "Choose a period:")
+                     "<blockquote><b>Every transaction, one by "
+                     "one.</b></blockquote>\n"
+                     "<b>Choose a period:</b>")
 
 
 def _period_buttons(prefix: str, active: Optional[str] = None,
@@ -566,73 +589,82 @@ def _token_decimals(symbol: str) -> int:
 
 
 def _money(amount_wei: int, symbol: str) -> str:
-    """Bold amount, escape ke saath — dust amount "<0.000001" ka "<"
-    HTML tag ban ke parse na tode (live bug)."""
+    """Escaped amount text — dust amount "<0.000001" ka "<" HTML tag
+    ban ke parse na tode (live bug). Bold poori line par lagta hai,
+    isliye yahan alag <b> nahi (nested bold se bacho)."""
     amount = format_amount(int(amount_wei), _token_decimals(symbol))
-    return f"<b>{html.escape(amount)} {html.escape(symbol)}</b>"
+    return f"{html.escape(amount)} {html.escape(symbol)}"
 
 
 def calculate_text(period: str) -> str:
     """/calculate: sirf total — ek line per (sender → receiver) jodi,
     dono disha alag-alag line (@A → @B aur @B → @A kabhi jodte nahi),
     token alag-alag, aakhir me har token ka grand total. Sirf tracker
-    ki dekhi hui (DB me saved) transactions ginti me aati hain."""
+    ki dekhi hui (DB me saved) transactions ginti me aati hain.
+    Design: poori list quote block me, har line bold; lambi list
+    expandable quote me taaki group me bheed na lage."""
     since = ist_midnight_epoch() if period == "today" else None
     rows = store.transfer_totals(since)
     title = f"🧮 <b>{_period_label(period)} Transfer Totals</b>"
     if not rows:
-        return "\n".join([title, _SEPARATOR, "<i>" + (
+        return "\n".join([title, _SEPARATOR, "<blockquote><i>" + (
             "No transfers recorded today." if period == "today"
-            else "No transfers recorded yet.") + "</i>"])
+            else "No transfers recorded yet.") + "</i></blockquote>"])
     users_by_address = {u["address"]: u for u in store.all_users()}
     rows.sort(key=lambda r: (_TOKEN_ORDER.get(r["token_symbol"], 9),
                              -r["amount_wei"]))
-    lines = [title, _SEPARATOR]
+    list_lines = []
     for row in rows[:CALC_MAX_LINES]:
-        lines.append(
-            f"{party_name(users_by_address.get(row['from_addr']))} → "
+        list_lines.append(
+            f"<b>{party_name(users_by_address.get(row['from_addr']))} → "
             f"{party_name(users_by_address.get(row['to_addr']))}: "
-            f"{_money(row['amount_wei'], row['token_symbol'])}")
+            f"{_money(row['amount_wei'], row['token_symbol'])}</b>")
     if len(rows) > CALC_MAX_LINES:
-        lines.append(f"<i>+ {len(rows) - CALC_MAX_LINES} more pairs</i>")
+        list_lines.append(f"<i>+ {len(rows) - CALC_MAX_LINES} more pairs</i>")
     grand: dict[str, int] = {}
     for row in rows:
         grand[row["token_symbol"]] = \
             grand.get(row["token_symbol"], 0) + row["amount_wei"]
-    lines.append(_SEPARATOR)
+    quote = "<blockquote expandable>" if len(list_lines) > 10 else "<blockquote>"
+    lines = [title, _SEPARATOR,
+             quote + "\n".join(list_lines) + "</blockquote>",
+             _SEPARATOR]
     for symbol in sorted(grand, key=lambda s: _TOKEN_ORDER.get(s, 9)):
-        lines.append(f"🏆 <b>Grand Total:</b> {_money(grand[symbol], symbol)}")
+        lines.append(f"🏆 <b>Grand Total: {_money(grand[symbol], symbol)}</b>")
     return "\n".join(lines)
 
 
 def history_text(period: str, page: int) -> tuple[str, InlineKeyboardMarkup]:
     """/history: detailed list — har transaction 1-1 alag line, total
     jod ke nahi, sabse nayi upar:
-    • @abc sent 50 USDT to @def · 26 Dec, 9:41 PM"""
+    • @abc sent 50 USDT to @def · 26 Dec, 9:41 PM
+    Design: list expandable quote me, har line bold, time italic."""
     since = ist_midnight_epoch() if period == "today" else None
     total = store.history_count(since)
     pages_total = max(1, (total + HISTORY_PAGE_SIZE - 1) // HISTORY_PAGE_SIZE)
     page = min(max(0, page), pages_total - 1)
     title = f"🧾 <b>Transaction History — {_period_label(period)}</b>"
     if total == 0:
-        text = "\n".join([title, _SEPARATOR, "<i>" + (
+        text = "\n".join([title, _SEPARATOR, "<blockquote><i>" + (
             "No transactions recorded today." if period == "today"
-            else "No transactions recorded yet.") + "</i>"])
+            else "No transactions recorded yet.") + "</i></blockquote>"])
         return text, history_keyboard(period, page, pages_total)
     rows = store.history_page(since, HISTORY_PAGE_SIZE,
                               page * HISTORY_PAGE_SIZE)
     users_by_address = {u["address"]: u for u in store.all_users()}
-    lines = [title, _SEPARATOR]
+    list_lines = []
     for tx in rows:
-        line = (f"• {party_name(users_by_address.get(tx['from_addr']))} sent "
+        line = (f"<b>• {party_name(users_by_address.get(tx['from_addr']))} sent "
                 f"{_money(tx['amount_wei'], tx['token_symbol'])} "
-                f"to {party_name(users_by_address.get(tx['to_addr']))}")
+                f"to {party_name(users_by_address.get(tx['to_addr']))}</b>")
         seen_at = tx.get("seen_at")
         if seen_at:
             when = datetime.fromtimestamp(int(seen_at), IST)
             line += " · <i>" + when.strftime("%d %b, %I:%M %p").lstrip("0") + "</i>"
-        lines.append(line)
-    lines.append(_SEPARATOR)
+        list_lines.append(line)
+    lines = [title, _SEPARATOR,
+             "<blockquote expandable>" + "\n".join(list_lines) + "</blockquote>",
+             _SEPARATOR]
     lines.append(f"<i>Page {page + 1}/{pages_total} · "
                  f"{total} transactions · Newest first</i>")
     return "\n".join(lines), history_keyboard(period, page, pages_total)
@@ -712,13 +744,14 @@ def tx_history_text(user_row: dict, page: int) -> tuple[str, InlineKeyboardMarku
     pages_total = max(1, (total + TX_PAGE_SIZE - 1) // TX_PAGE_SIZE)
     page = min(max(0, page), pages_total - 1)
     rows = store.txs_for_address(address, TX_PAGE_SIZE, page * TX_PAGE_SIZE)
-    title = f"🧾 <b>Previous Transactions — {display_name(user_row, address)}</b>"
+    title = f"🧾 <b>Previous Transactions —</b> {display_name(user_row, address)}"
     if total == 0:
-        text = f"{title}\nNo transactions yet."
+        text = f"{title}\n<blockquote><i>No transactions yet.</i></blockquote>"
     else:
-        # Notification jaisa hi simple format, ek line per transaction:
+        # Notification jaisa hi simple format, quote block me poori
+        # bold ek line per transaction:
         # @abc sent 50 USDT to @def / ... to Anonymous Wallet
-        lines = [title]
+        list_lines = []
         for tx in rows:
             decimals = NATIVE_DECIMALS if tx["kind"] == "native" \
                 else TOKENS[tx["token_symbol"]]["decimals"]
@@ -727,13 +760,13 @@ def tx_history_text(user_row: dict, page: int) -> tuple[str, InlineKeyboardMarku
                           else store.get_by_address(tx["from_addr"]))
             receiver_row = (user_row if tx["to_addr"] == address
                             else store.get_by_address(tx["to_addr"]))
-            lines.append(
-                f"{party_name(sender_row)} sent "
+            list_lines.append(
+                f"<b>{party_name(sender_row)} sent "
                 f"{html.escape(amount)} {html.escape(tx['token_symbol'])} "
-                f"to {party_name(receiver_row)}")
+                f"to {party_name(receiver_row)}</b>")
         pages = (total + TX_PAGE_SIZE - 1) // TX_PAGE_SIZE
-        lines.append(f"Page {page + 1}/{pages}")
-        text = "\n".join(lines)
+        text = (title + "\n<blockquote>" + "\n".join(list_lines)
+                + f"</blockquote>\n<i>Page {page + 1}/{pages}</i>")
 
     nav = []
     if page > 0:
@@ -769,7 +802,9 @@ async def on_tx_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         except ValueError:
             return
         if not row:
-            await query.edit_message_text("This address is no longer linked.")
+            await query.edit_message_text(
+                "<b>This address is no longer linked.</b>",
+                parse_mode=ParseMode.HTML)
             return
     text, keyboard = tx_history_text(row, page)
     try:
