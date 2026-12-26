@@ -213,7 +213,8 @@ async def _httpx_transport(url: str, payload: dict) -> dict:
     import httpx  # lazy: core logic/tests do not need httpx installed
 
     # trust_env=False: a stray HTTP_PROXY in the host env must not break RPC.
-    async with httpx.AsyncClient(timeout=15.0, trust_env=False) as client:
+    # Timeout chhota rakho: hang hua endpoint user ko der tak na rokhe.
+    async with httpx.AsyncClient(timeout=8.0, trust_env=False) as client:
         resp = await client.post(url, json=payload)
         resp.raise_for_status()
         return resp.json()
@@ -226,25 +227,35 @@ class BscRpc:
         self,
         urls: Optional[list[str]] = None,
         transport: Optional[Transport] = None,
+        request_timeout: float = 8.0,
     ) -> None:
         self.urls = urls or list(DEFAULT_RPC_URLS)
         self._transport = transport or _httpx_transport
+        self.request_timeout = request_timeout
         self._ids = itertools.count(1)
         self._preferred = 0  # index of last endpoint that worked
 
-    async def call(self, method: str, params: list) -> Any:
+    async def call(self, method: str, params: list,
+                   timeout: Optional[float] = None,
+                   max_endpoints: Optional[int] = None) -> Any:
         payload = {
             "jsonrpc": "2.0",
             "id": next(self._ids),
             "method": method,
             "params": params,
         }
+        per_endpoint = timeout if timeout is not None else self.request_timeout
         errors: list[str] = []
         order = list(range(self._preferred, len(self.urls))) + list(range(self._preferred))
+        if max_endpoints is not None:
+            order = order[:max_endpoints]
         for idx in order:
             url = self.urls[idx]
             try:
-                data = await self._transport(url, payload)
+                # wait_for: custom transport bhi hang ho to yahin ruk jaye,
+                # har endpoint par zyada se zyada per_endpoint seconds.
+                data = await asyncio.wait_for(
+                    self._transport(url, payload), timeout=per_endpoint)
             except Exception as exc:  # network error, timeout, HTTP error
                 errors.append(f"{url}: {exc}")
                 continue
@@ -266,22 +277,30 @@ class BscRpc:
     async def block_number(self) -> int:
         return parse_hex_int(await self.call("eth_blockNumber", []))
 
-    async def get_balance(self, address: str) -> int:
+    async def get_balance(self, address: str, **kw) -> int:
         """Native BNB balance in wei."""
-        return parse_hex_int(await self.call("eth_getBalance", [address, "latest"]))
+        return parse_hex_int(
+            await self.call("eth_getBalance", [address, "latest"], **kw))
 
-    async def token_balance(self, token_address: str, owner: str) -> int:
+    async def token_balance(self, token_address: str, owner: str, **kw) -> int:
         data = BALANCE_OF_SELECTOR + owner[2:].lower().rjust(64, "0")
         result = await self.call(
-            "eth_call", [{"to": token_address, "data": data}, "latest"]
+            "eth_call", [{"to": token_address, "data": data}, "latest"], **kw
         )
         return parse_hex_int(result) if result and result != "0x" else 0
 
     async def balances(self, address: str) -> dict[str, int]:
-        """BNB + every configured token, fetched concurrently."""
+        """BNB + every configured token, fetched concurrently.
+
+        Teeno calls parallel jaati hain. Har endpoint ko 5 sec aur zyada
+        se zyada 3 endpoints — sab hang ho jayein tab bhi ~15 sec me
+        RpcError aa jata hai, user hamesha ke liye atka nahi rehta.
+        """
+        kw = {"timeout": 5.0, "max_endpoints": 3}
         names = [NATIVE_SYMBOL] + list(TOKENS)
-        coros = [self.get_balance(address)] + [
-            self.token_balance(t["address"], address) for t in TOKENS.values()
+        coros = [self.get_balance(address, **kw)] + [
+            self.token_balance(t["address"], address, **kw)
+            for t in TOKENS.values()
         ]
         values = await asyncio.gather(*coros)
         return dict(zip(names, values))
