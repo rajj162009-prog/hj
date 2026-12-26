@@ -5,7 +5,7 @@ Watches every linked address:
   * BEP20 USDT / USDC Transfer logs (eth_getLogs)
 
 A transfer between two linked addresses is announced with both usernames,
-e.g. "@abc ne 50 USDT @def ko bheje".
+e.g. "@abc sent 50 USDT to @def".
 """
 from __future__ import annotations
 
@@ -40,7 +40,7 @@ def display_name(user: Optional[dict], address: str) -> str:
         return "@" + html.escape(user["username"])
     if user:
         return f"User {user['telegram_id']}"
-    return f"<code>{short_address(address)}</code>"
+    return f"<code>{html.escape(short_address(address))}</code>"
 
 
 def build_notification(tx: dict, users_by_address: dict[str, dict]) -> str:
@@ -49,25 +49,27 @@ def build_notification(tx: dict, users_by_address: dict[str, dict]) -> str:
     receiver = users_by_address.get(tx["to_addr"])
     decimals = NATIVE_DECIMALS if tx["kind"] == "native" else TOKENS[tx["token_symbol"]]["decimals"]
     amount = format_amount(int(tx["amount_wei"]), decimals)
-    money = f"<b>{amount} {tx['token_symbol']}</b>"
-    tx_link = f'<a href="{BSCSCAN_TX.format(tx_hash=tx["tx_hash"])}">BscScan par dekho</a>'
+    # Dust amount "<0.000001" escape bina HTML parse tod deta hai.
+    money = f"<b>{html.escape(amount)} {html.escape(tx['token_symbol'])}</b>"
+    tx_url = BSCSCAN_TX.format(tx_hash=tx["tx_hash"])
+    tx_link = f'<a href="{html.escape(tx_url, quote=True)}">View on BscScan</a>'
 
     if sender and receiver:
         headline = (
-            f"🔁 {display_name(sender, tx['from_addr'])} ne {money} "
-            f"{display_name(receiver, tx['to_addr'])} ko bheje"
+            f"🔁 {display_name(sender, tx['from_addr'])} sent {money} "
+            f"to {display_name(receiver, tx['to_addr'])}"
         )
     elif receiver:
-        headline = f"📥 {display_name(receiver, tx['to_addr'])} ko {money} mile"
+        headline = f"📥 {display_name(receiver, tx['to_addr'])} received {money}"
     elif sender:
-        headline = f"📤 {display_name(sender, tx['from_addr'])} ne {money} bheje"
+        headline = f"📤 {display_name(sender, tx['from_addr'])} sent {money}"
     else:  # pragma: no cover - tracker only records linked addresses
-        headline = f"💸 {money} transfer hue"
+        headline = f"💸 {money} transferred"
 
     lines = [
         headline,
-        f"From: <code>{short_address(tx['from_addr'])}</code> → "
-        f"To: <code>{short_address(tx['to_addr'])}</code>",
+        f"From: <code>{html.escape(short_address(tx['from_addr']))}</code> → "
+        f"To: <code>{html.escape(short_address(tx['to_addr']))}</code>",
         tx_link,
     ]
     return "\n".join(lines)
