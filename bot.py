@@ -7,6 +7,7 @@ Commands:
                      (kisi ke message par reply karke /balance = uska balance,
                       /balance @username = us bande ka balance)
   /housebalance      group ke saare linked addresses ka total
+  /track 0x...       kisi bhi wallet ka balance (link/save nahi hota)
   /calculate         Lifetime / Today — kisne kisko kitna bheja, sirf TOTAL
   /history           Today / Lifetime — har transaction 1-1 detailed list
 
@@ -52,6 +53,7 @@ from bsc import (
     InvalidAddress,
     RpcError,
     format_amount,
+    short_address,
     validate_address,
 )
 from store import Store
@@ -199,7 +201,8 @@ def format_balances(title: str, address: str, balances: dict[str, int]) -> str:
     return "\n".join(lines)
 
 
-async def show_balance(update: Update, user_row: dict) -> None:
+async def show_balance(update: Update, user_row: dict,
+                       title: Optional[str] = None) -> None:
     address = user_row["address"]
     # Turant placeholder: RPC slow ho tab bhi user ko pata chale bot
     # kaam kar raha hai, khaali chuppi kabhi na ho.
@@ -217,7 +220,8 @@ async def show_balance(update: Update, user_row: dict) -> None:
                             "⚠️ Something went wrong. "
                             "Please try again in a little while.")
         return
-    title = f"💰 <b>{display_name(user_row, address)}</b>"
+    if title is None:
+        title = f"💰 <b>{display_name(user_row, address)}</b>"
     await edit_or_reply(update, placeholder,
                         format_balances(title, address, balances),
                         keyboard=balance_keyboard(user_row["telegram_id"], address))
@@ -340,6 +344,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 "• <b>Reply</b> to someone's message with <code>/balance</code> — their balance\n"
                 "• <code>/balance @username</code> — that user's balance\n"
                 "• <code>/housebalance</code> — total balance of the group\n"
+                "• <code>/track 0x...</code> — check any wallet's balance\n"
                 "• <code>/calculate</code> — who sent how much to whom, totals only (Lifetime / Today)\n"
                 "• <code>/history</code> — every transaction, one by one (Today / Lifetime)\n"
                 "• <code>/unlink</code> — remove your address\n\n"
@@ -396,6 +401,41 @@ async def cmd_balance(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await reply(update, error)
         return
     await show_balance(update, row)
+
+
+async def cmd_track(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Kisi bhi wallet ka balance dekho — address link/save NAHI hota,
+    tracking list me nahi jata, kisi ka linked address overwrite nahi
+    hota. Sirf balance dekhne ka command hai."""
+    user = update.effective_user
+    store.touch_username(user.id, user.username)
+    if not context.args:
+        await reply(update,
+                    "Please include a wallet address, like this:\n"
+                    "<code>/track 0x1234...abcd</code>")
+        return
+    try:
+        address = validate_address(context.args[0])
+    except InvalidAddress as exc:
+        await reply(update, f"⚠️ {html.escape(str(exc))}")
+        return
+    if on_cooldown(user.id):
+        await reply(update, "⏳ Please wait a few seconds and try again — "
+                            "fetching the balance takes a moment.")
+        return
+    # Address kisi linked member ka hai to uska naam dikhao, warna
+    # sirf short address. Row sirf dikhane ke liye hai, save nahi hota.
+    linked = store.get_by_address(address)
+    short = html.escape(short_address(address))
+    if linked and linked.get("username"):
+        title = (f"💰 <b>{display_name(linked, address)}</b> · "
+                 f"<code>{short}</code>")
+        row = linked
+    else:
+        title = f"💰 <b><code>{short}</code></b>"
+        row = linked or {"telegram_id": 0, "username": None,
+                         "address": address}
+    await show_balance(update, row, title=title)
 
 
 async def cmd_housebalance(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -866,6 +906,7 @@ def build_application(token: Optional[str] = None) -> Application:
     app.add_handler(CommandHandler("unlink", cmd_unlink))
     app.add_handler(CommandHandler("balance", cmd_balance))
     app.add_handler(CommandHandler("housebalance", cmd_housebalance))
+    app.add_handler(CommandHandler("track", cmd_track))
     app.add_handler(CommandHandler("calculate", cmd_calculate))
     app.add_handler(CommandHandler("history", cmd_history))
     app.add_handler(CallbackQueryHandler(on_tx_button, pattern=r"^tx:"))
