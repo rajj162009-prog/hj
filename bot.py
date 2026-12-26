@@ -57,6 +57,10 @@ from tracker import Tracker, display_name
 logging.basicConfig(
     format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=logging.INFO)
 log = logging.getLogger("balance-bot")
+# httpx har Telegram request ka poora URL log karta hai jisme bot token
+# hota hai — WARNING se neeche band rakho taaki token logs me kabhi na dikhe.
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 load_dotenv()
 
@@ -93,10 +97,26 @@ def is_group(update: Update) -> bool:
     return bool(update.effective_chat and update.effective_chat.type in ("group", "supergroup"))
 
 
-async def reply(update: Update, text: str, keyboard=None) -> None:
-    await update.effective_message.reply_text(
+async def reply(update: Update, text: str, keyboard=None):
+    return await update.effective_message.reply_text(
         text, parse_mode=ParseMode.HTML, reply_markup=keyboard,
         disable_web_page_preview=True)
+
+
+async def edit_or_reply(update: Update, message, text: str, keyboard=None) -> None:
+    """Placeholder message ko final jawab se edit karo; edit fail ho to
+    naya message bhej do — user ko jawab har haal me mile."""
+    if message is not None:
+        try:
+            await message.edit_text(
+                text, parse_mode=ParseMode.HTML, reply_markup=keyboard,
+                disable_web_page_preview=True)
+            return
+        except TelegramError as exc:
+            if "not modified" in str(exc).lower():
+                return
+            log.warning("placeholder edit fail, naya message bhej raha hu: %s", exc)
+    await reply(update, text, keyboard=keyboard)
 
 
 # ------------------------------------------------------------------ balance
@@ -121,15 +141,26 @@ def format_balances(title: str, address: str, balances: dict[str, int]) -> str:
 
 async def show_balance(update: Update, user_row: dict) -> None:
     address = user_row["address"]
+    # Turant placeholder: RPC slow ho tab bhi user ko pata chale bot
+    # kaam kar raha hai, khaali chuppi kabhi na ho.
+    placeholder = await reply(update, "⏳ Balance la raha hu…")
     try:
         balances = await rpc.balances(address)
     except RpcError:
-        await reply(update, "⚠️ BSC network abhi jawab nahi de raha, "
+        await edit_or_reply(update, placeholder,
+                            "⚠️ BSC network abhi jawab nahi de raha, "
                             "1 minute baad phir try karo.")
         return
+    except Exception:
+        log.exception("balance laane me unexpected error")
+        await edit_or_reply(update, placeholder,
+                            "⚠️ Kuch gadbad ho gayi, thodi der baad "
+                            "phir try karo.")
+        return
     title = f"💰 <b>{display_name(user_row, address)} ka Balance</b>"
-    await reply(update, format_balances(title, address, balances),
-                keyboard=balance_keyboard(user_row["telegram_id"], address))
+    await edit_or_reply(update, placeholder,
+                        format_balances(title, address, balances),
+                        keyboard=balance_keyboard(user_row["telegram_id"], address))
 
 
 def resolve_balance_target(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -239,6 +270,8 @@ async def cmd_balance(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     user = update.effective_user
     store.touch_username(user.id, user.username)
     if on_cooldown(user.id):
+        await reply(update, "⏳ Thoda ruk ke try karo bhai, "
+                            "balance laane me kuch second lagte hain.")
         return
     row, error = resolve_balance_target(update, context)
     if error:
@@ -252,12 +285,15 @@ async def cmd_housebalance(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         await reply(update, "🏠 <code>/housebalance</code> group me chalega.")
         return
     if on_cooldown(update.effective_user.id, seconds=5):
+        await reply(update, "⏳ Thoda ruk ke try karo bhai, "
+                            "house balance laane me kuch second lagte hain.")
         return
     users = store.users_in_group(update.effective_chat.id)
     if not users:
         await reply(update, "🏠 Is group me abhi kisi ne address link nahi kiya. "
                             "Pehle <code>/link 0x...</code> karo.")
         return
+    placeholder = await reply(update, "⏳ House balance la raha hu…")
     semaphore = asyncio.Semaphore(5)
 
     async def fetch(row):
@@ -267,8 +303,15 @@ async def cmd_housebalance(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     try:
         all_balances = await asyncio.gather(*(fetch(u) for u in users))
     except RpcError:
-        await reply(update, "⚠️ BSC network abhi jawab nahi de raha, "
+        await edit_or_reply(update, placeholder,
+                            "⚠️ BSC network abhi jawab nahi de raha, "
                             "1 minute baad phir try karo.")
+        return
+    except Exception:
+        log.exception("house balance laane me unexpected error")
+        await edit_or_reply(update, placeholder,
+                            "⚠️ Kuch gadbad ho gayi, thodi der baad "
+                            "phir try karo.")
         return
     totals = {name: sum(b[name] for b in all_balances)
               for name in ["BNB"] + list(TOKENS)}
@@ -277,7 +320,7 @@ async def cmd_housebalance(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     for symbol, token in TOKENS.items():
         lines.append(
             f"💵 <b>{symbol}:</b> {format_amount(totals[symbol], token['decimals'])}")
-    await reply(update, "\n".join(lines))
+    await edit_or_reply(update, placeholder, "\n".join(lines))
 
 
 # ------------------------------------------------------- previous transactions
@@ -449,7 +492,10 @@ async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 def build_application(token: Optional[str] = None) -> Application:
+    # concurrent_updates: ek slow /balance baaki commands ko queue me
+    # na rokhe — har update alag task me handle hota hai.
     app = (Application.builder().token(token or BOT_TOKEN)
+           .concurrent_updates(True)
            .post_init(post_init).post_shutdown(post_shutdown).build())
     app.add_handler(CommandHandler(["start", "help"], cmd_start))
     app.add_handler(CommandHandler("link", cmd_link))
