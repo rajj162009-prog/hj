@@ -21,6 +21,7 @@ import html
 import json
 import logging
 import os
+import re
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -30,7 +31,7 @@ from urllib.parse import urlparse
 from dotenv import load_dotenv
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ParseMode
-from telegram.error import TelegramError
+from telegram.error import BadRequest, TelegramError
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -97,10 +98,37 @@ def is_group(update: Update) -> bool:
     return bool(update.effective_chat and update.effective_chat.type in ("group", "supergroup"))
 
 
+def plain_text(html_text: str) -> str:
+    """HTML message ka plain-text version (parse error par fallback ke liye).
+
+    Links ko "text (url)" bana deta hai taaki BscScan link plain me bhi
+    kaam kare, baaki tags hata ke entities (&lt; wagera) wapas asli
+    character me badal deta hai.
+    """
+    text = re.sub(r'<a href="([^"]+)">([^<]*)</a>', r"\2 (\1)", html_text)
+    text = re.sub(r"</?[a-zA-Z][^>]*>", "", text)
+    return html.unescape(text)
+
+
+def _is_parse_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return "parse" in msg or "entities" in msg
+
+
 async def reply(update: Update, text: str, keyboard=None):
-    return await update.effective_message.reply_text(
-        text, parse_mode=ParseMode.HTML, reply_markup=keyboard,
-        disable_web_page_preview=True)
+    try:
+        return await update.effective_message.reply_text(
+            text, parse_mode=ParseMode.HTML, reply_markup=keyboard,
+            disable_web_page_preview=True)
+    except BadRequest as exc:
+        if not _is_parse_error(exc):
+            raise
+        # HTML parse fail: wahi message bina parse_mode bhejo, user ko
+        # jawab har haal me mile (26 Dec 2026 live bug).
+        log.warning("HTML parse error, plain text bhej raha hu: %s", exc)
+        return await update.effective_message.reply_text(
+            plain_text(text), reply_markup=keyboard,
+            disable_web_page_preview=True)
 
 
 async def edit_or_reply(update: Update, message, text: str, keyboard=None) -> None:
@@ -112,6 +140,22 @@ async def edit_or_reply(update: Update, message, text: str, keyboard=None) -> No
                 text, parse_mode=ParseMode.HTML, reply_markup=keyboard,
                 disable_web_page_preview=True)
             return
+        except BadRequest as exc:
+            if _is_parse_error(exc):
+                # Placeholder par atka na rahe: wahi message plain text
+                # me edit kar do.
+                log.warning("HTML parse error, plain text edit: %s", exc)
+                try:
+                    await message.edit_text(
+                        plain_text(text), reply_markup=keyboard,
+                        disable_web_page_preview=True)
+                    return
+                except TelegramError:
+                    pass  # neeche naya message jayega
+            elif "not modified" in str(exc).lower():
+                return
+            else:
+                log.warning("placeholder edit fail, naya message: %s", exc)
         except TelegramError as exc:
             if "not modified" in str(exc).lower():
                 return
@@ -131,11 +175,15 @@ def balance_keyboard(telegram_id: int, address: str) -> InlineKeyboardMarkup:
 
 
 def format_balances(title: str, address: str, balances: dict[str, int]) -> str:
-    lines = [title, f"<code>{address}</code>", ""]
-    lines.append(f"🟡 <b>BNB:</b> {format_amount(balances['BNB'], NATIVE_DECIMALS)}")
+    # format_amount dust balance par "<0.000001" deta hai — escape na
+    # karo to "<" HTML tag ban ke parse tod deta hai (live bug).
+    lines = [title, f"<code>{html.escape(address)}</code>", ""]
+    lines.append(
+        f"🟡 <b>BNB:</b> {html.escape(format_amount(balances['BNB'], NATIVE_DECIMALS))}")
     for symbol, token in TOKENS.items():
         lines.append(
-            f"💵 <b>{symbol}:</b> {format_amount(balances[symbol], token['decimals'])}")
+            f"💵 <b>{html.escape(symbol)}:</b> "
+            f"{html.escape(format_amount(balances[symbol], token['decimals']))}")
     return "\n".join(lines)
 
 
@@ -143,21 +191,21 @@ async def show_balance(update: Update, user_row: dict) -> None:
     address = user_row["address"]
     # Turant placeholder: RPC slow ho tab bhi user ko pata chale bot
     # kaam kar raha hai, khaali chuppi kabhi na ho.
-    placeholder = await reply(update, "⏳ Balance la raha hu…")
+    placeholder = await reply(update, "⏳ Fetching balance…")
     try:
         balances = await rpc.balances(address)
     except RpcError:
         await edit_or_reply(update, placeholder,
-                            "⚠️ BSC network abhi jawab nahi de raha, "
-                            "1 minute baad phir try karo.")
+                            "⚠️ The BSC network is not responding right now. "
+                            "Please try again in a minute.")
         return
     except Exception:
         log.exception("balance laane me unexpected error")
         await edit_or_reply(update, placeholder,
-                            "⚠️ Kuch gadbad ho gayi, thodi der baad "
-                            "phir try karo.")
+                            "⚠️ Something went wrong. "
+                            "Please try again in a little while.")
         return
-    title = f"💰 <b>{display_name(user_row, address)} ka Balance</b>"
+    title = f"💰 <b>{display_name(user_row, address)} — Balance</b>"
     await edit_or_reply(update, placeholder,
                         format_balances(title, address, balances),
                         keyboard=balance_keyboard(user_row["telegram_id"], address))
@@ -174,12 +222,12 @@ def resolve_balance_target(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if msg.reply_to_message and msg.reply_to_message.from_user:
         target = msg.reply_to_message.from_user
         if target.is_bot:
-            return None, "Bot ka balance nahi hota bhai 😄 Kisi member ke message par reply karo."
+            return None, "Bots don't have a balance 😄 Reply to a member's message instead."
         row = store.get_by_id(target.id)
         if not row:
             name = f"@{target.username}" if target.username else target.first_name
-            return None, (f"{html.escape(name)} ne abhi address link nahi kiya. "
-                          f"Use bolo: <code>/link 0x...</code>")
+            return None, (f"{html.escape(name)} has not linked an address yet. "
+                          f"Ask them to send: <code>/link 0x...</code>")
         return row, None
 
     # @username mention or direct address in the command text
@@ -188,8 +236,8 @@ def resolve_balance_target(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if arg.startswith("@"):
             row = store.get_by_username(arg)
             if not row:
-                return None, (f"{html.escape(arg)} ka address linked nahi hai "
-                              f"(ya username galat hai).")
+                return None, (f"{html.escape(arg)} has no linked address "
+                              f"(or the username is wrong).")
             return row, None
         if arg.lower().startswith("0x"):
             try:
@@ -205,13 +253,13 @@ def resolve_balance_target(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if entity.type == "text_mention" and entity.user:
             row = store.get_by_id(entity.user.id)
             if not row:
-                return None, "Us bande ne abhi address link nahi kiya."
+                return None, "That user has not linked an address yet."
             return row, None
 
     row = store.get_by_id(sender.id)
     if not row:
-        return None, ("Tumne abhi address link nahi kiya. Pehle ye bhejo:\n"
-                      "<code>/link 0xTumharaBEP20Address</code>")
+        return None, ("You have not linked an address yet. Send this first:\n"
+                      "<code>/link 0xYourBEP20Address</code>")
     return row, None
 
 
@@ -219,22 +267,22 @@ def resolve_balance_target(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await reply(update,
-                "👋 <b>Balance Bot ready hai!</b>\n\n"
-                "• <code>/link 0x...</code> — apna BEP20 address connect karo\n"
-                "• <code>/balance</code> — apna balance\n"
-                "• Kisi ke message par <b>reply</b> karke <code>/balance</code> — uska balance\n"
-                "• <code>/balance @username</code> — us bande ka balance\n"
-                "• <code>/housebalance</code> — group ka total balance\n"
-                "• <code>/unlink</code> — address hatao\n\n"
-                "Linked address par paisa aaye ya jaye, group me apne aap "
-                "notification aa jayegi. 🔔")
+                "👋 <b>Balance Bot is ready!</b>\n\n"
+                "• <code>/link 0x...</code> — connect your BEP20 address\n"
+                "• <code>/balance</code> — your balance\n"
+                "• <b>Reply</b> to someone's message with <code>/balance</code> — their balance\n"
+                "• <code>/balance @username</code> — that user's balance\n"
+                "• <code>/housebalance</code> — total balance of the group\n"
+                "• <code>/unlink</code> — remove your address\n\n"
+                "Whenever money moves in or out of a linked address, "
+                "a notification will appear in the group automatically. 🔔")
 
 
 async def cmd_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
     store.touch_username(user.id, user.username)
     if not context.args:
-        await reply(update, "Address bhi bhejo, aise:\n<code>/link 0x1234...abcd</code>")
+        await reply(update, "Please include your address, like this:\n<code>/link 0x1234...abcd</code>")
         return
     try:
         address = validate_address(context.args[0])
@@ -244,34 +292,35 @@ async def cmd_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     group_id = update.effective_chat.id if is_group(update) else GROUP_ID
     result = store.link(user.id, user.username, address, group_id)
     if result == "taken":
-        await reply(update, "⚠️ Ye address pehle se kisi aur member se linked hai. "
-                            "Apna khud ka address link karo.")
+        await reply(update, "⚠️ This address is already linked to another member. "
+                            "Please link your own address.")
         return
-    verb = "update ho gaya" if result == "updated" else "link ho gaya"
+    verb = "updated" if result == "updated" else "linked"
     await reply(update,
-                f"✅ {display_name({'username': user.username, 'telegram_id': user.id}, address)} "
-                f"ka address {verb}!\n<code>{address}</code>\n\n"
-                f"Ab <code>/balance</code> se balance dekho, aur is address par "
-                f"transaction hote hi group me notification aayegi. 🔔"
+                f"✅ {display_name({'username': user.username, 'telegram_id': user.id}, address)}"
+                f"'s address is now {verb}!\n<code>{html.escape(address)}</code>\n\n"
+                f"Use <code>/balance</code> to check your balance. Whenever a "
+                f"transaction happens on this address, a notification will "
+                f"appear in the group. 🔔"
                 + ("" if group_id else
-                   "\n\n⚠️ Tumne private chat me link kiya hai aur GROUP_ID "
-                   "set nahi hai — notification ke liye group me /link karo "
-                   "ya .env me GROUP_ID dalo."))
+                   "\n\n⚠️ You linked in a private chat and GROUP_ID is not "
+                   "set — to get notifications, run /link in the group or "
+                   "set GROUP_ID in .env."))
 
 
 async def cmd_unlink(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if store.unlink(update.effective_user.id):
-        await reply(update, "🗑️ Address unlink ho gaya. Tracking band.")
+        await reply(update, "🗑️ Address unlinked. Tracking stopped.")
     else:
-        await reply(update, "Tumhara koi address linked hi nahi hai.")
+        await reply(update, "You don't have any address linked.")
 
 
 async def cmd_balance(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
     store.touch_username(user.id, user.username)
     if on_cooldown(user.id):
-        await reply(update, "⏳ Thoda ruk ke try karo bhai, "
-                            "balance laane me kuch second lagte hain.")
+        await reply(update, "⏳ Please wait a few seconds and try again — "
+                            "fetching the balance takes a moment.")
         return
     row, error = resolve_balance_target(update, context)
     if error:
@@ -282,18 +331,18 @@ async def cmd_balance(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
 async def cmd_housebalance(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_group(update):
-        await reply(update, "🏠 <code>/housebalance</code> group me chalega.")
+        await reply(update, "🏠 <code>/housebalance</code> works in a group.")
         return
     if on_cooldown(update.effective_user.id, seconds=5):
-        await reply(update, "⏳ Thoda ruk ke try karo bhai, "
-                            "house balance laane me kuch second lagte hain.")
+        await reply(update, "⏳ Please wait a few seconds and try again — "
+                            "fetching the house balance takes a moment.")
         return
     users = store.users_in_group(update.effective_chat.id)
     if not users:
-        await reply(update, "🏠 Is group me abhi kisi ne address link nahi kiya. "
-                            "Pehle <code>/link 0x...</code> karo.")
+        await reply(update, "🏠 Nobody in this group has linked an address yet. "
+                            "Start with <code>/link 0x...</code>.")
         return
-    placeholder = await reply(update, "⏳ House balance la raha hu…")
+    placeholder = await reply(update, "⏳ Fetching house balance…")
     semaphore = asyncio.Semaphore(5)
 
     async def fetch(row):
@@ -304,22 +353,24 @@ async def cmd_housebalance(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         all_balances = await asyncio.gather(*(fetch(u) for u in users))
     except RpcError:
         await edit_or_reply(update, placeholder,
-                            "⚠️ BSC network abhi jawab nahi de raha, "
-                            "1 minute baad phir try karo.")
+                            "⚠️ The BSC network is not responding right now. "
+                            "Please try again in a minute.")
         return
     except Exception:
         log.exception("house balance laane me unexpected error")
         await edit_or_reply(update, placeholder,
-                            "⚠️ Kuch gadbad ho gayi, thodi der baad "
-                            "phir try karo.")
+                            "⚠️ Something went wrong. "
+                            "Please try again in a little while.")
         return
     totals = {name: sum(b[name] for b in all_balances)
               for name in ["BNB"] + list(TOKENS)}
     lines = [f"🏠 <b>House Balance</b> ({len(users)} linked addresses)", ""]
-    lines.append(f"🟡 <b>BNB:</b> {format_amount(totals['BNB'], NATIVE_DECIMALS)}")
+    lines.append(
+        f"🟡 <b>BNB:</b> {html.escape(format_amount(totals['BNB'], NATIVE_DECIMALS))}")
     for symbol, token in TOKENS.items():
         lines.append(
-            f"💵 <b>{symbol}:</b> {format_amount(totals[symbol], token['decimals'])}")
+            f"💵 <b>{html.escape(symbol)}:</b> "
+            f"{html.escape(format_amount(totals[symbol], token['decimals']))}")
     await edit_or_reply(update, placeholder, "\n".join(lines))
 
 
@@ -333,9 +384,9 @@ def tx_history_text(user_row: dict, page: int) -> tuple[str, InlineKeyboardMarku
     rows = store.txs_for_address(address, TX_PAGE_SIZE, page * TX_PAGE_SIZE)
     title = f"🧾 <b>{display_name(user_row, address)} — Previous Transactions</b>"
     if total == 0:
-        text = (f"{title}\n\nAbhi tak koi transaction track nahi hui. "
-                f"Tracking shuru hone ke baad ki transactions yahan dikhengi.\n"
-                f"Purani history ke liye BscScan dekho 👇")
+        text = (f"{title}\n\nNo transactions tracked yet. "
+                f"Transactions will appear here once tracking starts.\n"
+                f"For older history, check BscScan 👇")
     else:
         lines = [title, ""]
         for tx in rows:
@@ -347,9 +398,10 @@ def tx_history_text(user_row: dict, page: int) -> tuple[str, InlineKeyboardMarku
             amount = format_amount(int(tx["amount_wei"]), decimals)
             link = BSCSCAN_TX.format(tx_hash=tx["tx_hash"])
             lines.append(
-                f"{arrow}<b>{amount} {tx['token_symbol']}</b> "
-                f"{'from' if incoming else 'to'} <code>{short_address(other)}</code> "
-                f'· <a href="{link}">tx</a>')
+                f"{arrow}<b>{html.escape(amount)} {html.escape(tx['token_symbol'])}</b> "
+                f"{'from' if incoming else 'to'} "
+                f"<code>{html.escape(short_address(other))}</code> "
+                f'· <a href="{html.escape(link, quote=True)}">tx</a>')
         pages = (total + TX_PAGE_SIZE - 1) // TX_PAGE_SIZE
         lines += ["", f"Page {page + 1}/{pages}"]
         text = "\n".join(lines)
@@ -362,7 +414,7 @@ def tx_history_text(user_row: dict, page: int) -> tuple[str, InlineKeyboardMarku
         nav.append(InlineKeyboardButton(
             "Next ➡️", callback_data=f"tx:{address}:{page + 1}"))
     keyboard_rows = ([nav] if nav else []) + [[
-        InlineKeyboardButton("🔎 BscScan par poori history",
+        InlineKeyboardButton("🔎 Full history on BscScan",
                              url=BSCSCAN_ADDRESS.format(address=address))]]
     return text, InlineKeyboardMarkup(keyboard_rows)
 
@@ -388,13 +440,21 @@ async def on_tx_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         except ValueError:
             return
         if not row:
-            await query.edit_message_text("Ye address ab linked nahi hai.")
+            await query.edit_message_text("This address is no longer linked.")
             return
     text, keyboard = tx_history_text(row, page)
     try:
         await query.edit_message_text(
             text, parse_mode=ParseMode.HTML, reply_markup=keyboard,
             disable_web_page_preview=True)
+    except BadRequest as exc:
+        if _is_parse_error(exc):
+            log.warning("HTML parse error, plain text edit: %s", exc)
+            await query.edit_message_text(
+                plain_text(text), reply_markup=keyboard,
+                disable_web_page_preview=True)
+        elif "not modified" not in str(exc).lower():
+            raise
     except TelegramError as exc:
         if "not modified" not in str(exc).lower():
             raise
@@ -468,9 +528,17 @@ def start_health_server(port: Optional[int] = None) -> Optional[ThreadingHTTPSer
 
 async def post_init(application: Application) -> None:
     async def send(group_id: int, text: str) -> None:
-        await application.bot.send_message(
-            group_id, text, parse_mode=ParseMode.HTML,
-            disable_web_page_preview=True)
+        try:
+            await application.bot.send_message(
+                group_id, text, parse_mode=ParseMode.HTML,
+                disable_web_page_preview=True)
+        except BadRequest as exc:
+            if not _is_parse_error(exc):
+                raise
+            log.warning("HTML parse error, plain text notification: %s", exc)
+            await application.bot.send_message(
+                group_id, plain_text(text),
+                disable_web_page_preview=True)
 
     application.bot_data["tracker_task"] = asyncio.create_task(
         tracker.run_forever(send, poll_seconds=POLL_SECONDS))
