@@ -199,26 +199,38 @@ def meets_min_tx_amount(amount_raw: int, symbol: Optional[str] = None,
     return int(amount_raw) >= min_tx_amount_raw(decimals)
 
 
-def format_amount(raw: int, decimals: int = 18, max_dp: int = 6) -> str:
-    """Format a raw integer amount, trimming trailing zeros.
+def format_amount(raw: int, decimals: int = 18, max_dp: int = 2) -> str:
+    """Format a raw integer amount for display, max 2 decimal places.
+
+    Amount hamesha truncate hoti hai (round-up kabhi nahi), taaki
+    balance asal se zyada na dikhe. 0.01 se kam positive amount
+    "<0.01" dikhti hai — 0.0000001 jaisi lambi decimal kabhi nahi.
+    Ye sirf dikhane ka format hai; andar ka hisaab asal raw amount
+    par hi chalta hai.
 
     >>> format_amount(1500000000000000000)
     '1.5'
+    >>> format_amount(502567 * 10 ** 14)
+    '50.25'
+    >>> format_amount(10 ** 11)
+    '<0.01'
     >>> format_amount(0)
     '0'
     """
     if raw == 0:
         return "0"
+    # Display par 2 decimal se zyada kabhi nahi, caller kuch bhi mange.
+    max_dp = max(0, min(int(max_dp), 2))
     quantum = Decimal(1).scaleb(-max_dp)
     with localcontext() as ctx:
         # Bahut badi amount par default 28-digit precision quantize ko
         # InvalidOperation se gira deti thi.
         ctx.prec = max(50, len(str(abs(raw))) + max_dp + 2)
         value = Decimal(raw) / (Decimal(10) ** decimals)
-        rounded = value.quantize(quantum, rounding=ROUND_DOWN)
-    if rounded == 0:
-        return f"<{quantum.normalize():f}"
-    text = f"{rounded:,.{max_dp}f}"
+        truncated = value.quantize(quantum, rounding=ROUND_DOWN)
+    if truncated == 0:
+        return f"<{quantum.normalize():f}" if raw > 0 else f">-{quantum.normalize():f}"
+    text = f"{truncated:,.{max_dp}f}"
     return text.rstrip("0").rstrip(".") if "." in text else text
 
 
