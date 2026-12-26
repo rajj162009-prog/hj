@@ -20,6 +20,7 @@ from bsc import (
     BscRpc,
     RpcError,
     format_amount,
+    meets_min_tx_amount,
     parse_hex_int,
     short_address,
     to_checksum_address,
@@ -273,6 +274,12 @@ class Tracker:
         for tx in sorted(found, key=lambda t: (t["block_number"], t["log_index"])):
             if not self.store.insert_observed(tx):
                 continue  # already announced before a restart
+            if not meets_min_tx_amount(tx["amount_wei"],
+                                       symbol=tx["token_symbol"]):
+                # 0.01 se kam: DB me save ho gayi (dedupe ke liye), lekin
+                # group notification nahi jayegi aur list/total me bhi
+                # nahi dikhegi (filter store me hai).
+                continue
             group_ids = set()
             for addr in (tx["from_addr"], tx["to_addr"]):
                 user = users_by_address.get(addr)
