@@ -1,53 +1,180 @@
-"""SQLite storage for linked users, observed transactions and tracker state."""
+"""Storage for linked users, observed transactions and tracker state.
+
+Do backend, ek hi interface:
+  * DATABASE_URL set hai to Postgres (Supabase free tier ke saath chalta
+    hai) — data Render ke bahar rehta hai, isliye code edit / redeploy /
+    restart par /link aur history kabhi nahi udti.
+  * DATABASE_URL nahi hai to purani SQLite file (bot.db) — local/VPS ke
+    liye theek, lekin Render free par redeploy me ud sakti hai.
+
+Bot aur tracker ko farak nahi padta backend kaunsa hai; dono Store ke
+wahi methods use karte hain. Table pehli baar me apne aap ban jati hain.
+"""
 from __future__ import annotations
 
 import sqlite3
 import threading
 import time
-from typing import Optional
+from typing import Callable, Optional
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS users (
-    telegram_id   INTEGER PRIMARY KEY,
-    username      TEXT,
-    username_lower TEXT,
-    address       TEXT NOT NULL UNIQUE,
-    group_id      INTEGER,
-    linked_at     INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_users_username ON users(username_lower);
+_SQLITE_SCHEMA = [
+    """
+    CREATE TABLE IF NOT EXISTS users (
+        telegram_id   INTEGER PRIMARY KEY,
+        username      TEXT,
+        username_lower TEXT,
+        address       TEXT NOT NULL UNIQUE,
+        group_id      INTEGER,
+        linked_at     INTEGER NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_users_username ON users(username_lower)",
+    """
+    CREATE TABLE IF NOT EXISTS observed_txs (
+        id           INTEGER PRIMARY KEY AUTOINCREMENT,
+        tx_hash      TEXT NOT NULL,
+        log_index    INTEGER NOT NULL,
+        kind         TEXT NOT NULL,
+        token_symbol TEXT NOT NULL,
+        from_addr    TEXT NOT NULL,
+        to_addr      TEXT NOT NULL,
+        amount_wei   TEXT NOT NULL,
+        block_number INTEGER NOT NULL,
+        seen_at      INTEGER NOT NULL,
+        UNIQUE(tx_hash, log_index, kind)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_txs_from ON observed_txs(from_addr, block_number DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_txs_to ON observed_txs(to_addr, block_number DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_txs_seen ON observed_txs(seen_at)",
+    """
+    CREATE TABLE IF NOT EXISTS state (
+        key   TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+    )
+    """,
+]
 
-CREATE TABLE IF NOT EXISTS observed_txs (
-    id           INTEGER PRIMARY KEY AUTOINCREMENT,
-    tx_hash      TEXT NOT NULL,
-    log_index    INTEGER NOT NULL,
-    kind         TEXT NOT NULL,          -- 'native' | 'token'
-    token_symbol TEXT NOT NULL,          -- BNB | USDT | USDC
-    from_addr    TEXT NOT NULL,
-    to_addr      TEXT NOT NULL,
-    amount_wei   TEXT NOT NULL,          -- integer as text (can exceed int64)
-    block_number INTEGER NOT NULL,
-    seen_at      INTEGER NOT NULL,
-    UNIQUE(tx_hash, log_index, kind)
-);
-CREATE INDEX IF NOT EXISTS idx_txs_from ON observed_txs(from_addr, block_number DESC);
-CREATE INDEX IF NOT EXISTS idx_txs_to   ON observed_txs(to_addr, block_number DESC);
+_POSTGRES_SCHEMA = [
+    """
+    CREATE TABLE IF NOT EXISTS users (
+        telegram_id   BIGINT PRIMARY KEY,
+        username      TEXT,
+        username_lower TEXT,
+        address       TEXT NOT NULL UNIQUE,
+        group_id      BIGINT,
+        linked_at     BIGINT NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_users_username ON users(username_lower)",
+    """
+    CREATE TABLE IF NOT EXISTS observed_txs (
+        id           BIGSERIAL PRIMARY KEY,
+        tx_hash      TEXT NOT NULL,
+        log_index    INTEGER NOT NULL,
+        kind         TEXT NOT NULL,
+        token_symbol TEXT NOT NULL,
+        from_addr    TEXT NOT NULL,
+        to_addr      TEXT NOT NULL,
+        amount_wei   TEXT NOT NULL,
+        block_number BIGINT NOT NULL,
+        seen_at      BIGINT NOT NULL,
+        UNIQUE(tx_hash, log_index, kind)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_txs_from ON observed_txs(from_addr, block_number DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_txs_to ON observed_txs(to_addr, block_number DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_txs_seen ON observed_txs(seen_at)",
+    """
+    CREATE TABLE IF NOT EXISTS state (
+        key   TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+    )
+    """,
+]
 
-CREATE TABLE IF NOT EXISTS state (
-    key   TEXT PRIMARY KEY,
-    value TEXT NOT NULL
-);
-"""
+
+def normalize_database_url(url: str) -> str:
+    """Supabase/Heroku style connection string ko psycopg ke hisaab se
+    theek karo: postgres:// -> postgresql://, aur Supabase par sslmode
+    na diya ho to sslmode=require jod do (bina SSL ke Supabase mana
+    kar deta hai)."""
+    url = url.strip()
+    if url.startswith("postgres://"):
+        url = "postgresql://" + url[len("postgres://"):]
+    if "supabase" in url and "sslmode=" not in url:
+        url += ("&" if "?" in url else "?") + "sslmode=require"
+    return url
+
+
+def _is_unique_violation(exc: Exception) -> bool:
+    if isinstance(exc, sqlite3.IntegrityError):
+        return True
+    if getattr(exc, "sqlstate", None) == "23505":  # Postgres unique_violation
+        return True
+    return type(exc).__name__ == "UniqueViolation"
+
+
+def _is_connection_error(exc: Exception) -> bool:
+    return type(exc).__name__ in ("OperationalError", "InterfaceError")
 
 
 class Store:
-    def __init__(self, path: str = "bot.db") -> None:
-        self._conn = sqlite3.connect(path, check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
+    def __init__(self, path: str = "bot.db",
+                 database_url: Optional[str] = None,
+                 pg_connect: Optional[Callable] = None) -> None:
         self._lock = threading.Lock()
+        self._pg_connect = pg_connect
+        self._database_url = normalize_database_url(database_url) \
+            if database_url and database_url.strip() else None
+        self.backend = "postgres" if self._database_url else "sqlite"
+        if self._database_url:
+            self._conn = self._connect_postgres()
+            schema = _POSTGRES_SCHEMA
+        else:
+            self._conn = sqlite3.connect(path, check_same_thread=False)
+            self._conn.row_factory = sqlite3.Row
+            schema = _SQLITE_SCHEMA
         with self._lock:
-            self._conn.executescript(SCHEMA)
+            for statement in schema:
+                self._execute(statement)
             self._conn.commit()
+
+    # ------------------------------------------------------------- plumbing
+
+    def _connect_postgres(self):
+        if self._pg_connect is not None:  # tests ke liye fake connection
+            return self._pg_connect(self._database_url)
+        import psycopg
+        from psycopg.rows import dict_row
+
+        # prepare_threshold=None: Supabase ke pooler (PgBouncer transaction
+        # mode) ke saath prepared statements atak sakte hain, isliye band.
+        return psycopg.connect(
+            self._database_url, row_factory=dict_row,
+            prepare_threshold=None, connect_timeout=10)
+
+    def _execute(self, sql: str, params: tuple = ()):
+        """Ek query chalao. SQL hamesha '?' placeholder me likha hai;
+        Postgres ke liye '%s' me badal jata hai. Connection gir gaya ho
+        (Supabase/Render restart) to ek baar reconnect karke retry."""
+        if self.backend == "postgres":
+            sql = sql.replace("?", "%s")
+        try:
+            return self._conn.execute(sql, params)
+        except Exception as exc:
+            if self.backend != "postgres" or not _is_connection_error(exc):
+                raise
+            try:
+                self._conn.close()
+            except Exception:
+                pass
+            self._conn = self._connect_postgres()
+            return self._conn.execute(sql, params)
+
+    @staticmethod
+    def _dict(row) -> Optional[dict]:
+        return dict(row) if row is not None else None
 
     # ---------------------------------------------------------------- users
 
@@ -55,15 +182,15 @@ class Store:
              address: str, group_id: Optional[int]) -> str:
         """Link (or re-link) an address. Returns 'linked' | 'updated' | 'taken'."""
         with self._lock:
-            owner = self._conn.execute(
+            owner = self._execute(
                 "SELECT telegram_id FROM users WHERE address = ?", (address,)
             ).fetchone()
             if owner and owner["telegram_id"] != telegram_id:
                 return "taken"
-            existing = self._conn.execute(
+            existing = self._execute(
                 "SELECT telegram_id FROM users WHERE telegram_id = ?", (telegram_id,)
             ).fetchone()
-            self._conn.execute(
+            self._execute(
                 """
                 INSERT INTO users (telegram_id, username, username_lower, address, group_id, linked_at)
                 VALUES (?, ?, ?, ?, ?, ?)
@@ -81,7 +208,7 @@ class Store:
 
     def unlink(self, telegram_id: int) -> bool:
         with self._lock:
-            cur = self._conn.execute(
+            cur = self._execute(
                 "DELETE FROM users WHERE telegram_id = ?", (telegram_id,))
             self._conn.commit()
             return cur.rowcount > 0
@@ -91,7 +218,7 @@ class Store:
         if not username:
             return
         with self._lock:
-            self._conn.execute(
+            self._execute(
                 "UPDATE users SET username = ?, username_lower = ? WHERE telegram_id = ?",
                 (username, username.lower(), telegram_id),
             )
@@ -99,31 +226,31 @@ class Store:
 
     def get_by_id(self, telegram_id: int) -> Optional[dict]:
         with self._lock:
-            row = self._conn.execute(
+            row = self._execute(
                 "SELECT * FROM users WHERE telegram_id = ?", (telegram_id,)).fetchone()
-            return dict(row) if row else None
+            return self._dict(row)
 
     def get_by_username(self, username: str) -> Optional[dict]:
         with self._lock:
-            row = self._conn.execute(
+            row = self._execute(
                 "SELECT * FROM users WHERE username_lower = ?",
                 (username.lstrip("@").lower(),)).fetchone()
-            return dict(row) if row else None
+            return self._dict(row)
 
     def get_by_address(self, address: str) -> Optional[dict]:
         with self._lock:
-            row = self._conn.execute(
+            row = self._execute(
                 "SELECT * FROM users WHERE address = ?", (address,)).fetchone()
-            return dict(row) if row else None
+            return self._dict(row)
 
     def all_users(self) -> list[dict]:
         with self._lock:
-            rows = self._conn.execute("SELECT * FROM users").fetchall()
+            rows = self._execute("SELECT * FROM users").fetchall()
             return [dict(r) for r in rows]
 
     def users_in_group(self, group_id: int) -> list[dict]:
         with self._lock:
-            rows = self._conn.execute(
+            rows = self._execute(
                 "SELECT * FROM users WHERE group_id = ?", (group_id,)).fetchall()
             return [dict(r) for r in rows]
 
@@ -134,7 +261,7 @@ class Store:
         (this is what stops duplicate group notifications after a restart)."""
         with self._lock:
             try:
-                self._conn.execute(
+                self._execute(
                     """
                     INSERT INTO observed_txs
                         (tx_hash, log_index, kind, token_symbol, from_addr,
@@ -143,17 +270,20 @@ class Store:
                     """,
                     (tx["tx_hash"], tx["log_index"], tx["kind"], tx["token_symbol"],
                      tx["from_addr"], tx["to_addr"], str(tx["amount_wei"]),
-                     tx["block_number"], int(time.time())),
+                     tx["block_number"],
+                     int(tx.get("seen_at") or time.time())),
                 )
                 self._conn.commit()
                 return True
-            except sqlite3.IntegrityError:
+            except Exception as exc:
+                if not _is_unique_violation(exc):
+                    raise
                 self._conn.rollback()
                 return False
 
     def txs_for_address(self, address: str, limit: int = 5, offset: int = 0) -> list[dict]:
         with self._lock:
-            rows = self._conn.execute(
+            rows = self._execute(
                 """
                 SELECT * FROM observed_txs
                 WHERE from_addr = ? OR to_addr = ?
@@ -166,23 +296,95 @@ class Store:
 
     def tx_count_for_address(self, address: str) -> int:
         with self._lock:
-            row = self._conn.execute(
+            row = self._execute(
                 "SELECT COUNT(*) AS c FROM observed_txs WHERE from_addr = ? OR to_addr = ?",
                 (address, address),
             ).fetchone()
             return int(row["c"])
 
+    def transfer_totals(self, since_epoch: Optional[int] = None) -> list[dict]:
+        """/calculate ke liye: har (sender, receiver, token) jodi ka kul
+        amount. Amount text me hai aur int64 se bada ho sakta hai, isliye
+        jod Python me hota hai, SQL SUM me nahi. since_epoch diya ho to
+        sirf uske baad dekhi gayi transactions (Today ke liye IST
+        aadhi-raat ka epoch bot bhejta hai)."""
+        with self._lock:
+            if since_epoch is None:
+                rows = self._execute(
+                    "SELECT from_addr, to_addr, token_symbol, amount_wei "
+                    "FROM observed_txs").fetchall()
+            else:
+                rows = self._execute(
+                    "SELECT from_addr, to_addr, token_symbol, amount_wei "
+                    "FROM observed_txs WHERE seen_at >= ?",
+                    (int(since_epoch),)).fetchall()
+        totals: dict[tuple, dict] = {}
+        for row in rows:
+            key = (row["from_addr"], row["to_addr"], row["token_symbol"])
+            entry = totals.get(key)
+            if entry is None:
+                entry = totals[key] = {
+                    "from_addr": row["from_addr"],
+                    "to_addr": row["to_addr"],
+                    "token_symbol": row["token_symbol"],
+                    "amount_wei": 0,
+                    "tx_count": 0,
+                }
+            entry["amount_wei"] += int(row["amount_wei"])
+            entry["tx_count"] += 1
+        return list(totals.values())
+
+    def history_count(self, since_epoch: Optional[int] = None) -> int:
+        """/history me kul kitni transactions hain (pagination ke liye).
+        since_epoch diya ho to sirf uske baad ki (Today)."""
+        with self._lock:
+            if since_epoch is None:
+                row = self._execute(
+                    "SELECT COUNT(*) AS c FROM observed_txs").fetchone()
+            else:
+                row = self._execute(
+                    "SELECT COUNT(*) AS c FROM observed_txs WHERE seen_at >= ?",
+                    (int(since_epoch),)).fetchone()
+            return int(row["c"])
+
+    def history_page(self, since_epoch: Optional[int] = None,
+                     limit: int = 20, offset: int = 0) -> list[dict]:
+        """/history: har transaction alag row, sabse
+        nayi upar. since_epoch diya ho to sirf uske baad ki (Today ke
+        liye IST aadhi-raat ka epoch bot bhejta hai)."""
+        with self._lock:
+            if since_epoch is None:
+                rows = self._execute(
+                    """
+                    SELECT * FROM observed_txs
+                    ORDER BY seen_at DESC, block_number DESC, id DESC
+                    LIMIT ? OFFSET ?
+                    """,
+                    (limit, offset),
+                ).fetchall()
+            else:
+                rows = self._execute(
+                    """
+                    SELECT * FROM observed_txs
+                    WHERE seen_at >= ?
+                    ORDER BY seen_at DESC, block_number DESC, id DESC
+                    LIMIT ? OFFSET ?
+                    """,
+                    (int(since_epoch), limit, offset),
+                ).fetchall()
+            return [dict(r) for r in rows]
+
     # ---------------------------------------------------------------- state
 
     def get_state(self, key: str) -> Optional[str]:
         with self._lock:
-            row = self._conn.execute(
+            row = self._execute(
                 "SELECT value FROM state WHERE key = ?", (key,)).fetchone()
             return row["value"] if row else None
 
     def set_state(self, key: str, value: str) -> None:
         with self._lock:
-            self._conn.execute(
+            self._execute(
                 "INSERT INTO state (key, value) VALUES (?, ?) "
                 "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                 (key, value),
