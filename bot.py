@@ -1,6 +1,9 @@
 """BIEXC group balance bot — Telegram + BSC (BEP20).
 
 Commands:
+  /start             hisaab session shuru karo (samay note ho jata hai)
+  /end               session band karo, aakhri hisaab wahi dikhta hai
+  /help              saare commands ki list
   /link 0x...        apna BEP20 address connect karo
   /unlink            address hatao
   /balance           apna balance
@@ -10,9 +13,13 @@ Commands:
   /track 0x...       kisi bhi wallet ka balance (link/save nahi hota)
   /calculate         Lifetime / Today — kisne kisko kitna bheja, sirf TOTAL
   /history           Today / Lifetime — har transaction 1-1 detailed list
-  /today             pichhle 24 ghante ka live on-chain net hisaab:
-                     kis dost se kitna lena hai / kisko kitna dena hai
-                     (reply/@username se us bande ka hisaab)
+  /today             live on-chain net hisaab: kis dost se kitna
+                     lena hai / kisko kitna dena hai. Session chalu
+                     ho (/start kiya ho) to /start ke samay se ab
+                     tak ka scan (24 ghante par rukta nahi), warna
+                     pichhle 24 ghante ka
+                     (reply/@username se us bande ka hisaab,
+                      usi ke session ke samay se)
   /profile           apna profile card photo (pfp, balance, highest tx)
                      (reply/@username se us bande ka card)
 
@@ -83,7 +90,9 @@ load_dotenv()
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 try:
     GROUP_ID = int(os.environ["GROUP_ID"]) if os.environ.get("GROUP_ID", "").strip() else None
-    POLL_SECONDS = float(os.environ.get("POLL_SECONDS", "4"))
+    # 1.5 sec: bot 4-6 dosto ke liye hai, notification turant aana
+    # chahiye; public RPC par itna bojh na ke barabar hai.
+    POLL_SECONDS = float(os.environ.get("POLL_SECONDS", "1.5"))
 except ValueError:
     raise SystemExit("GROUP_ID number aur POLL_SECONDS seconds me hona chahiye (.env check karo).")
 DB_PATH = os.environ.get("DB_PATH", "bot.db")
@@ -110,8 +119,49 @@ live_history = BnbScanHistoryClient(
 TX_PAGE_SIZE = 5
 _cooldowns: dict[int, float] = {}
 
+IST = timezone(timedelta(hours=5, minutes=30), name="IST")
 
-def on_cooldown(user_id: int, seconds: float = 3.0) -> bool:
+
+def _fmt_ist(epoch: int) -> str:
+    """Epoch ko '26 Dec, 9:00 PM IST' jaisa saaf samay banao."""
+    when = datetime.fromtimestamp(int(epoch), IST)
+    hour12 = when.hour % 12 or 12
+    return (f"{when.day} {when:%b}, {hour12}:{when:%M %p} IST")
+
+
+def _duration_text(seconds: int) -> str:
+    """Session kitni der se chalu hai — '2 days 4 hours' / '31 hours'
+    / '45 minutes'."""
+    seconds = max(0, int(seconds))
+    if seconds < 3600:
+        minutes = max(1, seconds // 60)
+        return f"{minutes} minute" + ("" if minutes == 1 else "s")
+    days, rest = divmod(seconds, 86400)
+    hours = rest // 3600
+    if days:
+        text = f"{days} day" + ("" if days == 1 else "s")
+        if hours:
+            text += f" {hours} hour" + ("" if hours == 1 else "s")
+        return text
+    return f"{hours} hour" + ("" if hours == 1 else "s")
+
+
+# Hisaab session ka scan /start dabane ke usi pal se FRESH shuru
+# hota hai — 24 ghante peeche se bilkul nahi (Raj ki safaai).
+# Session chalu ho to scan 24 ghante par rukta nahi: session 3 din
+# chala to scan theek 3 din ka, /start se /end tak.
+
+
+def _session_line(session_start: int, now_epoch: int) -> str:
+    return (f"<b>Counting from "
+            f"{_fmt_ist(session_start)} · "
+            f"session running "
+            f"{_duration_text(now_epoch - session_start)}</b>")
+
+
+def on_cooldown(user_id: int, seconds: float = 2.0) -> bool:
+    # Halka cooldown: spam ruke, lekin dost ko ruka hua na lage
+    # (4-6 logo ka bot hai, balance cache bhi hai).
     now = time.monotonic()
     if len(_cooldowns) > 1000:  # purani entries saaf, memory na badhe
         for uid in [u for u, t in _cooldowns.items() if now - t > 60]:
@@ -196,6 +246,27 @@ async def edit_or_reply(update: Update, message, text: str, keyboard=None) -> No
     await reply(update, text, keyboard=keyboard)
 
 
+async def _placeholder_while(update: Update, text: str, coro):
+    """Placeholder bhejte-bhejte asli kaam bhi chala do.
+
+    Pehle placeholder ka Telegram round-trip khatam hota tha, phir
+    RPC/scan shuru hota tha — dono ka samay jud jata tha. Ab dono
+    parallel: kul samay dono me se bade wala, jod nahi.
+    Returns (placeholder_message, result_or_exception) — exception
+    bhi placeholder ke saath laut-ti hai taaki caller usi message ko
+    error se edit kar sake."""
+    task = asyncio.ensure_future(coro)
+    try:
+        placeholder = await reply(update, text)
+    except BaseException:
+        task.cancel()
+        raise
+    try:
+        return placeholder, await task
+    except BaseException as exc:  # caller type dekh ke faisla karega
+        return placeholder, exc
+
+
 # ------------------------------------------------------------------ balance
 
 def balance_keyboard(telegram_id: int, address: str) -> InlineKeyboardMarkup:
@@ -225,18 +296,20 @@ def format_balances(title: str, address: str, balances: dict[str, int]) -> str:
 async def show_balance(update: Update, user_row: dict,
                        title: Optional[str] = None) -> None:
     address = user_row["address"]
-    # Turant placeholder: RPC slow ho tab bhi user ko pata chale bot
-    # kaam kar raha hai, khaali chuppi kabhi na ho.
-    placeholder = await reply(update, "⏳ <b>Fetching balance…</b>")
-    try:
-        balances = await rpc.balances(address)
-    except RpcError:
+    # Turant placeholder, aur balance fetch usi ke saath parallel:
+    # RPC slow ho tab bhi user ko pata chale bot kaam kar raha hai,
+    # khaali chuppi kabhi na ho.
+    placeholder, balances = await _placeholder_while(
+        update, "⏳ <b>Fetching balance…</b>",
+        rpc.balances(address))
+    if isinstance(balances, RpcError):
         await edit_or_reply(update, placeholder,
                             "⚠️ <b>The BSC network is not responding right now.</b>\n"
                             "<i>Please try again in a minute.</i>")
         return
-    except Exception:
-        log.exception("balance laane me unexpected error")
+    if isinstance(balances, BaseException):
+        log.exception("balance laane me unexpected error",
+                      exc_info=balances)
         await edit_or_reply(update, placeholder,
                             "⚠️ <b>Something went wrong.</b>\n"
                             "<i>Please try again in a little while.</i>")
@@ -378,10 +451,12 @@ def resolve_balance_target(update: Update, context: ContextTypes.DEFAULT_TYPE,
 
 # ------------------------------------------------------------------ commands
 
-async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await reply(update,
                 "👋 <b>Balance Bot is ready!</b>\n"
                 "<blockquote expandable>"
+                "• <code>/start</code> — <b>start your hisaab session (time is noted)</b>\n"
+                "• <code>/end</code> — <b>end the session and see the final hisaab</b>\n"
                 "• <code>/link 0x...</code> — <b>connect your BEP20 address</b>\n"
                 "• <code>/balance</code> — <b>your balance</b>\n"
                 "• <b>Reply</b> to someone's message with <code>/balance</code> — <b>their balance</b>\n"
@@ -390,12 +465,49 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 "• <code>/track 0x...</code> — <b>check any wallet's balance</b>\n"
                 "• <code>/calculate</code> — <b>who sent how much to whom, totals only (Lifetime / Today)</b>\n"
                 "• <code>/history</code> — <b>every transaction, one by one (Today / Lifetime)</b>\n"
-                "• <code>/today</code> — <b>last 24 hours live on-chain: who owes you, who you owe</b>\n"
+                "• <code>/today</code> — <b>live on-chain hisaab: who owes you, who you owe (session running = fresh from /start until /end, otherwise last 24 hours)</b>\n"
                 "• <code>/profile</code> — <b>your profile card photo (pfp, balance, highest transaction)</b>\n"
                 "• <code>/unlink</code> — <b>remove your address</b>"
                 "</blockquote>\n"
                 "<i>Whenever money moves in or out of a linked address, "
                 "a notification will appear in the group automatically.</i> 🔔")
+
+
+async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Hisaab session shuru karo — samay DB me note ho jata hai.
+    Hisaab /start dabane ke usi pal se fresh ginna shuru hota hai,
+    peeche ka kuch nahi judta. Jab tak /end na ho scan 24 ghante
+    par rukta nahi: session 3 din chala to scan theek 3 din ka.
+    /today aur /history-/calculate ka Today isi window se ginte
+    hain. Pehle se session chalu
+    ho to purana samay hi rehta hai, reset nahi hota."""
+    user = update.effective_user
+    store.touch_username(user.id, user.username)
+    now_epoch = int(time.time())
+    started, created = store.start_session(user.id, now_epoch)
+    if created:
+        text = ("▶️ <b>Hisaab session started!</b>\n"
+                f"<blockquote>{_session_line(started, now_epoch)}\n"
+                "<b>The hisaab counts fresh from this moment, and "
+                "keeps adding until you send</b> <code>/end</code>"
+                "<b> — even if the session runs for days.</b>"
+                "</blockquote>\n"
+                "<i>Send</i> <code>/end</code> <i>when the hisaab is "
+                "done to see the final report.</i> · <code>/help</code>")
+        if not store.get_by_id(user.id):
+            text += ("\n⚠️ <b>You have not linked an address yet</b> — "
+                     "<i>send</i> <code>/link 0xYourBEP20Address</code> "
+                     "<i>so your hisaab can be checked.</i>")
+        await reply(update, text)
+    else:
+        await reply(update,
+                    "⏳ <b>Your hisaab session is already running.</b>\n"
+                    f"<blockquote>{_session_line(started, now_epoch)}\n"
+                    "<b>It was not reset</b> — <code>/today</code> "
+                    "<b>still counts from the original start.</b>"
+                    "</blockquote>\n"
+                    "<i>Send</i> <code>/end</code> <i>to finish and see "
+                    "the final hisaab.</i>")
 
 
 async def cmd_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -492,7 +604,7 @@ async def cmd_housebalance(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     if not is_group(update):
         await reply(update, "🏠 <code>/housebalance</code> <b>works in a group.</b>")
         return
-    if on_cooldown(update.effective_user.id, seconds=5):
+    if on_cooldown(update.effective_user.id, seconds=3):
         await reply(update, "⏳ <b>Please wait a few seconds and try again</b> — "
                             "<i>fetching the house balance takes a moment.</i>")
         return
@@ -502,22 +614,18 @@ async def cmd_housebalance(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                             "address yet.</b>\n<blockquote>Start with "
                             "<code>/link 0x...</code>.</blockquote>")
         return
-    placeholder = await reply(update, "⏳ <b>Fetching house balance…</b>")
-    semaphore = asyncio.Semaphore(5)
-
-    async def fetch(row):
-        async with semaphore:
-            return await rpc.balances(row["address"])
-
-    try:
-        all_balances = await asyncio.gather(*(fetch(u) for u in users))
-    except RpcError:
+    # Saare wallet EK batch request me, placeholder ke saath parallel.
+    placeholder, all_balances = await _placeholder_while(
+        update, "⏳ <b>Fetching house balance…</b>",
+        rpc.balances_many([u["address"] for u in users]))
+    if isinstance(all_balances, RpcError):
         await edit_or_reply(update, placeholder,
                             "⚠️ <b>The BSC network is not responding right now.</b>\n"
                             "<i>Please try again in a minute.</i>")
         return
-    except Exception:
-        log.exception("house balance laane me unexpected error")
+    if isinstance(all_balances, BaseException):
+        log.exception("house balance laane me unexpected error",
+                      exc_info=all_balances)
         await edit_or_reply(update, placeholder,
                             "⚠️ <b>Something went wrong.</b>\n"
                             "<i>Please try again in a little while.</i>")
@@ -541,7 +649,6 @@ async def cmd_housebalance(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 # /history   = DETAILED list, har transaction 1-1 alag line.
 # Dono me Lifetime / Today button, bina dobara command bheje switch.
 
-IST = timezone(timedelta(hours=5, minutes=30), name="IST")
 CALC_MAX_LINES = 30           # message Telegram limit me rahe
 HISTORY_PAGE_SIZE = 20        # ek message me 20 line, Telegram limit safe
 _TOKEN_ORDER = {"USDT": 0, "BNB": 1, "USDC": 2}
@@ -628,20 +735,43 @@ def _money(amount_wei: int, symbol: str) -> str:
     return f"{html.escape(amount)} {html.escape(symbol)}"
 
 
-def calculate_text(period: str) -> str:
+def _today_since(viewer_id: Optional[int]) -> tuple[int, Optional[int]]:
+    """'Today' kahan se ginna hai: dekhne wale ka hisaab session
+    chalu ho to /start ke samay se (fresh), warna aaj ki IST aadhi-raat se.
+    Returns (since_epoch, session_start_or_None)."""
+    if viewer_id is not None:
+        session_start = store.get_session(viewer_id)
+        if session_start is not None:
+            return session_start, session_start
+    return ist_midnight_epoch(), None
+
+
+def calculate_text(period: str, viewer_id: Optional[int] = None) -> str:
     """/calculate: sirf total — ek line per (sender → receiver) jodi,
     dono disha alag-alag line (@A → @B aur @B → @A kabhi jodte nahi),
     token alag-alag, aakhir me har token ka grand total. Sirf tracker
     ki dekhi hui (DB me saved) transactions ginti me aati hain.
+    Today: button dabane wale ka session chalu ho to /start ke samay
+    se, warna aaj ki IST aadhi-raat se.
     Design: poori list quote block me, har line bold; lambi list
     expandable quote me taaki group me bheed na lage."""
-    since = ist_midnight_epoch() if period == "today" else None
+    if period == "today":
+        since, session_start = _today_since(viewer_id)
+    else:
+        since, session_start = None, None
     rows = store.transfer_totals(since)
-    title = f"🧮 <b>{_period_label(period)} Transfer Totals</b>"
+    title = (f"🧮 <b>{'Session' if session_start else _period_label(period)}"
+             " Transfer Totals</b>")
+    head = [title, _SEPARATOR]
+    if session_start:
+        head.append(_session_line(session_start, int(time.time())))
     if not rows:
-        return "\n".join([title, _SEPARATOR, "<blockquote><i>" + (
-            "No transfers recorded today." if period == "today"
-            else "No transfers recorded yet.") + "</i></blockquote>"])
+        empty = ("No transfers recorded in this session yet."
+                 if session_start else
+                 "No transfers recorded today." if period == "today"
+                 else "No transfers recorded yet.")
+        return "\n".join([*head,
+                          f"<blockquote><i>{empty}</i></blockquote>"])
     users_by_address = {u["address"]: u for u in store.all_users()}
     rows.sort(key=lambda r: (_TOKEN_ORDER.get(r["token_symbol"], 9),
                              -r["amount_wei"]))
@@ -658,7 +788,7 @@ def calculate_text(period: str) -> str:
         grand[row["token_symbol"]] = \
             grand.get(row["token_symbol"], 0) + row["amount_wei"]
     quote = "<blockquote expandable>" if len(list_lines) > 10 else "<blockquote>"
-    lines = [title, _SEPARATOR,
+    lines = [*head,
              quote + "\n".join(list_lines) + "</blockquote>",
              _SEPARATOR]
     for symbol in sorted(grand, key=lambda s: _TOKEN_ORDER.get(s, 9)):
@@ -666,23 +796,40 @@ def calculate_text(period: str) -> str:
     return "\n".join(lines)
 
 
-def history_text(period: str, page: int) -> tuple[str, InlineKeyboardMarkup]:
+def history_text(period: str, page: int,
+                 viewer_id: Optional[int] = None) -> tuple[str, InlineKeyboardMarkup]:
     """/history: detailed list — har transaction 1-1 alag line, total
     jod ke nahi, sabse nayi upar:
     • @abc sent 50 USDT to @def · 26 Dec, 9:41 PM
+    Today: button dabane wale ka session chalu ho to /start ke samay
+    se, warna aaj ki IST aadhi-raat se. Lifetime waisa ka waisa.
     Design: list expandable quote me, har line bold, time italic."""
-    since = ist_midnight_epoch() if period == "today" else None
-    total = store.history_count(since)
+    if period == "today":
+        since, session_start = _today_since(viewer_id)
+    else:
+        since, session_start = None, None
+    # Page + count ek query me; page hadd se bahar ho to aakhri page
+    # dobara mango (aam haal me ek hi query lagti hai).
+    rows, total = store.history_page_and_count(
+        since, HISTORY_PAGE_SIZE, page * HISTORY_PAGE_SIZE)
     pages_total = max(1, (total + HISTORY_PAGE_SIZE - 1) // HISTORY_PAGE_SIZE)
-    page = min(max(0, page), pages_total - 1)
-    title = f"🧾 <b>Transaction History — {_period_label(period)}</b>"
+    if page >= pages_total:
+        page = pages_total - 1
+        rows, total = store.history_page_and_count(
+            since, HISTORY_PAGE_SIZE, page * HISTORY_PAGE_SIZE)
+    title = (f"🧾 <b>Transaction History — "
+             f"{'Session' if session_start else _period_label(period)}</b>")
+    head = [title, _SEPARATOR]
+    if session_start:
+        head.append(_session_line(session_start, int(time.time())))
     if total == 0:
-        text = "\n".join([title, _SEPARATOR, "<blockquote><i>" + (
-            "No transactions recorded today." if period == "today"
-            else "No transactions recorded yet.") + "</i></blockquote>"])
+        empty = ("No transactions recorded in this session yet."
+                 if session_start else
+                 "No transactions recorded today." if period == "today"
+                 else "No transactions recorded yet.")
+        text = "\n".join([*head,
+                          f"<blockquote><i>{empty}</i></blockquote>"])
         return text, history_keyboard(period, page, pages_total)
-    rows = store.history_page(since, HISTORY_PAGE_SIZE,
-                              page * HISTORY_PAGE_SIZE)
     users_by_address = {u["address"]: u for u in store.all_users()}
     list_lines = []
     for tx in rows:
@@ -694,7 +841,7 @@ def history_text(period: str, page: int) -> tuple[str, InlineKeyboardMarkup]:
             when = datetime.fromtimestamp(int(seen_at), IST)
             line += " · <i>" + when.strftime("%d %b, %I:%M %p").lstrip("0") + "</i>"
         list_lines.append(line)
-    lines = [title, _SEPARATOR,
+    lines = [*head,
              "<blockquote expandable>" + "\n".join(list_lines) + "</blockquote>",
              _SEPARATOR]
     lines.append(f"<i>Page {page + 1}/{pages_total} · "
@@ -711,8 +858,13 @@ async def cmd_history(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
 
 # ------------------------------------------------------------------- today
-# /today = pichhle 24 ghante (rolling) ka NET hisaab, seedha
-# blockchain se live detect karke — bot ke saved DB data se nahi.
+# /today = NET hisaab, seedha blockchain se live detect karke — bot
+# ke saved DB data se nahi. Window: us bande ka hisaab session chalu
+# ho (/start kiya ho, /end nahi) to /start ke usi pal se fresh
+# ab tak ka poora scan — session 3 din chala to theek 3 din ka
+# scan, 24 ghante par rukta nahi; session na ho to
+# pichhle 24 ghante (rolling). /end par wahi hisaab aakhri report
+# ban ke aata hai aur session band ho jata hai.
 # Sirf dusre LINKED wallets ke saath hue direct BNB/USDT/USDC
 # transfers ginte hain; anonymous wallet is hisaab me nahi aata.
 # Net ka matlab (Raj ka example): dost se 50 liye, 150 diye ->
@@ -722,8 +874,14 @@ TODAY_WINDOW_SECONDS = 24 * 3600
 
 
 def today_text(user_row: dict, transfers: list[dict],
-               since_epoch: int) -> str:
-    """Live transfers se har dost ka net lena/dena, token alag-alag."""
+               since_epoch: int,
+               session_start: Optional[int] = None,
+               final: bool = False,
+               now_epoch: Optional[int] = None) -> str:
+    """Live transfers se har dost ka net lena/dena, token alag-alag.
+    session_start diya ho to heading me session ka samay aur kitni
+    der chala ye dikhta hai; final=True matlab /end wali aakhri
+    report."""
     target = user_row["address"]
     users_by_address = {u["address"]: u for u in store.all_users()}
     # (dost ka address, token) -> received/sent raw amount
@@ -751,14 +909,30 @@ def today_text(user_row: dict, transfers: list[dict],
             entry["received"] += amount
         # Anonymous wallet / khud ko bheja paisa is hisaab me nahi.
 
-    title = f"🕐 <b>Last 24 Hours — {party_name(user_row)}</b>"
+    if final:
+        title = f"🏁 <b>Final Session Report — {party_name(user_row)}</b>"
+    elif session_start:
+        title = f"🕐 <b>Session Report — {party_name(user_row)}</b>"
+    else:
+        title = f"🕐 <b>Last 24 Hours — {party_name(user_row)}</b>"
+    head = [title, _SEPARATOR]
+    if session_start:
+        head.append(_session_line(
+            session_start,
+            now_epoch if now_epoch is not None else int(time.time())))
     note = ("<i>Live on-chain via BNBScan · direct BNB and "
             "USDT/USDC transfers with linked wallets only.</i>")
+    if final:
+        note += "\n<i>Session closed. Send</i> <code>/start</code> " \
+                "<i>to begin a new hisaab.</i>"
     if not ledger:
+        empty = ("No transactions with linked wallets in this session."
+                 if session_start else
+                 "No transactions with linked wallets in the "
+                 "last 24 hours.")
         return "\n".join([
-            title, _SEPARATOR,
-            "<blockquote><i>No transactions with linked wallets in "
-            "the last 24 hours.</i></blockquote>",
+            *head,
+            f"<blockquote><i>{empty}</i></blockquote>",
             note])
 
     # Dost ke hisaab se samooh; dost ke andar token ka kram USDT pehle.
@@ -797,7 +971,7 @@ def today_text(user_row: dict, transfers: list[dict],
         blocks.append("<blockquote>" + "\n".join(block_lines)
                       + "</blockquote>")
 
-    lines = [title, _SEPARATOR, *blocks, _SEPARATOR]
+    lines = [*head, *blocks, _SEPARATOR]
     for symbol in sorted(overall, key=lambda s: _TOKEN_ORDER.get(s, 9)):
         net = overall[symbol]
         if net > 0:
@@ -813,10 +987,122 @@ def today_text(user_row: dict, transfers: list[dict],
     return "\n".join(lines)
 
 
+def final_report_text(users: list[dict],
+                      transfers_by_address: dict[str, list[dict]],
+                      since_epoch: int, session_start: int,
+                      now_epoch: Optional[int] = None) -> str:
+    """/end ki aakhri report: SAB linked dosto ka net profit/loss,
+    har dost ke apne wallet ke live scan se. Net = diya - liya:
+    zyada diya to + (will receive), zyada liya to - (will pay).
+    Sirf linked dosto ke aapas ke direct BNB/USDT/USDC transfers,
+    token alag-alag, 0.01 se kam ginna nahi. Sab ke net ka jod
+    aapas me barabar hota hai — ek ka lena dusre ka dena."""
+    users_by_address = {u["address"]: u for u in users}
+    head = ["🏁 <b>Final Session Report — All Friends</b>", _SEPARATOR,
+            _session_line(session_start,
+                          now_epoch if now_epoch is not None
+                          else int(time.time()))]
+    blocks = []
+    # Dost ka kram: sabse bada net pehle (token ke hisaab se raw
+    # tulna sirf kram ke liye hai, jod kabhi nahi hota).
+    friend_rows = []
+    for user in users:
+        target = user["address"]
+        ledger: dict[str, dict] = {}
+        for tx in transfers_by_address.get(target, []):
+            if int(tx.get("timestamp") or 0) < since_epoch:
+                continue
+            symbol = tx.get("token_symbol")
+            amount = int(tx.get("amount_wei") or 0)
+            if symbol not in _TOKEN_ORDER or \
+                    not meets_min_tx_amount(amount, symbol=symbol):
+                continue
+            from_addr, to_addr = tx.get("from_addr"), tx.get("to_addr")
+            if from_addr == target and to_addr in users_by_address \
+                    and to_addr != target:
+                ledger.setdefault(symbol, {"received": 0, "sent": 0})
+                ledger[symbol]["sent"] += amount
+            elif to_addr == target and from_addr in users_by_address \
+                    and from_addr != target:
+                ledger.setdefault(symbol, {"received": 0, "sent": 0})
+                ledger[symbol]["received"] += amount
+        biggest = max((abs(e["sent"] - e["received"])
+                       for e in ledger.values()), default=0)
+        friend_rows.append((biggest, user, ledger))
+    friend_rows.sort(key=lambda item: (-item[0],
+                                       party_name(item[1]).lower()))
+    for _, user, ledger in friend_rows:
+        name = party_name(user)
+        if not ledger:
+            blocks.append(f"<blockquote><b>{name}: 0 USDT "
+                          "(settled)</b></blockquote>")
+            continue
+        block_lines = []
+        for symbol in sorted(ledger, key=lambda s: _TOKEN_ORDER.get(s, 9)):
+            entry = ledger[symbol]
+            net = entry["sent"] - entry["received"]
+            if net > 0:
+                headline = f"{name}: +{_money(net, symbol)} (will receive)"
+            elif net < 0:
+                headline = f"{name}: -{_money(-net, symbol)} (will pay)"
+            else:
+                headline = f"{name}: 0 {html.escape(symbol)} (settled)"
+            block_lines.append(f"<b>{headline}</b>")
+            block_lines.append(
+                f"<i>Received {_money(entry['received'], symbol)} · "
+                f"Sent {_money(entry['sent'], symbol)}</i>")
+        blocks.append("<blockquote>" + "\n".join(block_lines)
+                      + "</blockquote>")
+    note = ("<i>Live on-chain via BNBScan · direct BNB and "
+            "USDT/USDC transfers between linked wallets only.</i>\n"
+            "<i>Session closed. Send</i> <code>/start</code> "
+            "<i>to begin a new hisaab.</i>")
+    return "\n".join([*head, *blocks, _SEPARATOR, note])
+
+
+async def _send_live_settlement(update: Update, row: dict,
+                                since_epoch: int,
+                                session_start: Optional[int] = None,
+                                final: bool = False) -> bool:
+    """Blockchain se live scan karke net hisaab bhejo. True matlab
+    report pahunch gayi; False matlab dikkat aayi aur saaf error
+    gaya (chuppi kabhi nahi, aadha hisaab kabhi nahi — BNBScan
+    client coverage/pagination ki suraksha khud rakhta hai)."""
+    placeholder, transfers = await _placeholder_while(
+        update, "⏳ <b>Checking the blockchain…</b>",
+        live_history.fetch_transfers(
+            row["address"], since_epoch, timeout=25.0))
+    if isinstance(transfers, LiveHistoryError):
+        log.warning("live history lookup fail", exc_info=transfers)
+        await edit_or_reply(
+            update, placeholder,
+            "⚠️ <b>Couldn't check the blockchain right now.</b>\n"
+            "<i>The live history source is busy or unreachable — "
+            "please try again in a minute.</i>")
+        return False
+    if isinstance(transfers, BaseException):
+        log.exception("today hisaab me unexpected error",
+                      exc_info=transfers)
+        await edit_or_reply(update, placeholder,
+                            "⚠️ <b>Something went wrong.</b>\n"
+                            "<i>Please try again in a little while.</i>")
+        return False
+    await edit_or_reply(
+        update, placeholder,
+        today_text(row, transfers, since_epoch,
+                   session_start=session_start, final=final,
+                   now_epoch=int(time.time())))
+    return True
+
+
 async def cmd_today(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Pichhle 24 ghante ka net hisaab, command ke samay blockchain
-    se live detect karke. Bot ka saved data isme bilkul nahi padhta;
-    DB se sirf ye pata chalta hai kaun-kaun linked dost hai."""
+    """Net hisaab, command ke samay blockchain se live detect karke.
+    Bot ka saved data isme bilkul nahi padhta; DB se sirf ye pata
+    chalta hai kaun-kaun linked dost hai aur kiska session kab se
+    chalu hai. Window usi bande ke session se ginna hai jiska hisaab
+    dekha ja raha hai: session chalu ho to /start se 24 ghante
+    pehle se ab tak (session jitna lamba, scan utna lamba), warna
+    pichhle 24 ghante."""
     user = update.effective_user
     store.touch_username(user.id, user.username)
     if on_cooldown(user.id):
@@ -827,33 +1113,85 @@ async def cmd_today(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if error:
         await reply(update, error)
         return
-    if not store.get_by_address(row["address"]):
+    linked = store.get_by_address(row["address"])
+    if not linked:
         await reply(update, "<b>That wallet isn't linked to a member.</b>\n"
                             "<blockquote>Use <code>/today</code>, reply "
                             "to a member with <code>/today</code>, or "
                             "<code>/today @username</code>.</blockquote>")
         return
-    placeholder = await reply(update, "⏳ <b>Checking the blockchain…</b>")
-    since_epoch = int(time.time()) - TODAY_WINDOW_SECONDS
-    try:
-        transfers = await live_history.fetch_transfers(
-            row["address"], since_epoch, timeout=25.0)
-    except LiveHistoryError:
-        log.warning("live history lookup fail", exc_info=True)
+    # Session wallet ke malik ka lagega, command bhejne wale ka nahi
+    # (direct address diye par bhi).
+    session_start = store.get_session(linked["telegram_id"])
+    since_epoch = session_start if session_start is not None \
+        else int(time.time()) - TODAY_WINDOW_SECONDS
+    await _send_live_settlement(update, row, since_epoch,
+                                session_start=session_start)
+
+
+async def cmd_end(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Hisaab session band karo: SAB linked dosto ka net profit/loss
+    dikhao — har dost ke wallet ka live on-chain scan parallel
+    chal ke, session window (/start ke fresh samay se ab tak)
+    ka. Report pahunch jaye tabhi session saaf hota hai; scan fail
+    ho to session chalu rehta hai taaki /end dobara try ho sake —
+    aadha hisaab kabhi nahi dikhta."""
+    user = update.effective_user
+    store.touch_username(user.id, user.username)
+    if on_cooldown(user.id):
+        await reply(update, "⏳ <b>Please wait a few seconds and try again</b> — "
+                            "<i>checking the blockchain takes a moment.</i>")
+        return
+    session_start = store.get_session(user.id)
+    if session_start is None:
+        await reply(update,
+                    "<b>No hisaab session is running.</b>\n"
+                    "<blockquote>Send <code>/start</code> to begin one — "
+                    "the hisaab counts fresh from that moment "
+                    "until you send <code>/end</code>."
+                    "</blockquote>")
+        return
+    users = store.all_users()
+    if not users:
+        await reply(update,
+                    "<b>No linked wallets yet.</b>\n"
+                    "<blockquote>Your session is still running. Link "
+                    "addresses with <code>/link 0x...</code> first, "
+                    "then <code>/end</code> again.</blockquote>")
+        return
+    since_epoch = session_start
+    # Har dost ka wallet parallel scan, placeholder ke saath-saath;
+    # kul wait bandha hua.
+    placeholder, results = await _placeholder_while(
+        update, "⏳ <b>Checking the blockchain…</b>",
+        asyncio.wait_for(
+            asyncio.gather(*(
+                live_history.fetch_transfers(
+                    u["address"], since_epoch, timeout=25.0)
+                for u in users),
+                return_exceptions=True),
+            timeout=30.0))
+    if isinstance(results, BaseException):
+        log.exception("end hisaab me unexpected error", exc_info=results)
+        results = None
+    if results is None or any(isinstance(r, Exception) for r in results):
+        if results is not None:
+            for r in results:
+                if isinstance(r, Exception):
+                    log.warning("live history lookup fail", exc_info=r)
         await edit_or_reply(
             update, placeholder,
             "⚠️ <b>Couldn't check the blockchain right now.</b>\n"
-            "<i>The live history source is busy or unreachable — "
-            "please try again in a minute.</i>")
+            "<i>Your session is still running — please try "
+            "<code>/end</code> again in a minute.</i>")
         return
-    except Exception:
-        log.exception("today hisaab me unexpected error")
-        await edit_or_reply(update, placeholder,
-                            "⚠️ <b>Something went wrong.</b>\n"
-                            "<i>Please try again in a little while.</i>")
-        return
-    await edit_or_reply(update, placeholder,
-                        today_text(row, transfers, since_epoch))
+    transfers_by_address = {u["address"]: transfers
+                            for u, transfers in zip(users, results)}
+    await edit_or_reply(
+        update, placeholder,
+        final_report_text(users, transfers_by_address, since_epoch,
+                          session_start, now_epoch=int(time.time())))
+    store.end_session(user.id)
 
 
 # ------------------------------------------------------------------ profile
@@ -904,10 +1242,12 @@ def _plain_party(row: Optional[dict]) -> str:
     return "Anonymous Wallet"
 
 
-def _profile_card_data(row: dict, balances: dict[str, int]) -> dict:
+def _profile_card_data(row: dict, balances: dict[str, int],
+                       stats: Optional[dict] = None) -> dict:
     """Card par dikhne wali saari accurate values, formatted."""
     address = row["address"]
-    stats = store.profile_stats(address)
+    if stats is None:
+        stats = store.profile_stats(address)
     volume = stats["volume_by_token"]
     # Total volume: USDT mukhya hai; USDT volume na ho to sabse bade
     # token ka volume uske naam ke saath (alag token kabhi jodte nahi).
@@ -988,12 +1328,18 @@ async def cmd_profile(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                             "to a member with <code>/profile</code>, or "
                             "<code>/profile @username</code>.</blockquote>")
         return
-    placeholder = await reply(update, "⏳ <b>Making your card…</b>")
-    # Balance aur pfp parallel — ek dusre ka intezaar nahi, isliye fast.
-    balances_result, pfp_bytes = await asyncio.gather(
-        rpc.balances(row["address"]),
-        _fetch_pfp(context.bot, row["telegram_id"]),
-        return_exceptions=True)
+    # Balance, pfp aur DB stats teeno parallel, placeholder ke
+    # saath-saath — ek dusre ka intezaar bilkul nahi.
+    placeholder, gathered = await _placeholder_while(
+        update, "⏳ <b>Making your card…</b>",
+        asyncio.gather(
+            rpc.balances(row["address"]),
+            _fetch_pfp(context.bot, row["telegram_id"]),
+            asyncio.to_thread(store.profile_stats, row["address"]),
+            return_exceptions=True))
+    if isinstance(gathered, BaseException):
+        gathered = (gathered, None, None)
+    balances_result, pfp_bytes, stats = gathered
     if isinstance(balances_result, RpcError):
         await edit_or_reply(update, placeholder,
                             "⚠️ <b>The BSC network is not responding right now.</b>\n"
@@ -1008,9 +1354,11 @@ async def cmd_profile(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
     if isinstance(pfp_bytes, BaseException):
         pfp_bytes = None  # akshar wala avatar ban jayega
+    if isinstance(stats, BaseException):
+        stats = None  # _profile_card_data khud le lega
     balances = balances_result
     try:
-        data = _profile_card_data(row, balances)
+        data = _profile_card_data(row, balances, stats=stats)
         png = await asyncio.to_thread(
             render_profile_card, pfp_bytes=pfp_bytes, **data)
     except Exception:
@@ -1086,12 +1434,15 @@ async def on_calculate_button(update: Update, context: ContextTypes.DEFAULT_TYPE
             page = max(0, int(parts[2]))
         except ValueError:
             page = 0
-        text, keyboard = history_text(parts[1], page)
+        # Today ka window button dabane wale ke session se ginna hai.
+        viewer_id = query.from_user.id if getattr(query, "from_user", None) else None
+        text, keyboard = history_text(parts[1], page, viewer_id=viewer_id)
         await _edit_menu(query, text, keyboard)
         return
     if len(parts) == 2 and parts[0] == "calc" \
             and parts[1] in ("lifetime", "today"):
-        await _edit_menu(query, calculate_text(parts[1]),
+        viewer_id = query.from_user.id if getattr(query, "from_user", None) else None
+        await _edit_menu(query, calculate_text(parts[1], viewer_id=viewer_id),
                          calculate_keyboard(active=parts[1]))
         return
     if parts == ["hist", "menu"] or (parts and parts[0] == "hist"):
@@ -1106,10 +1457,14 @@ async def on_calculate_button(update: Update, context: ContextTypes.DEFAULT_TYPE
 
 def tx_history_text(user_row: dict, page: int) -> tuple[str, InlineKeyboardMarkup]:
     address = user_row["address"]
-    total = store.tx_count_for_address(address)
+    rows, total = store.tx_page_and_count(
+        address, TX_PAGE_SIZE, page * TX_PAGE_SIZE)
     pages_total = max(1, (total + TX_PAGE_SIZE - 1) // TX_PAGE_SIZE)
-    page = min(max(0, page), pages_total - 1)
-    rows = store.txs_for_address(address, TX_PAGE_SIZE, page * TX_PAGE_SIZE)
+    if page >= pages_total:
+        page = pages_total - 1
+        rows, total = store.tx_page_and_count(
+            address, TX_PAGE_SIZE, page * TX_PAGE_SIZE)
+    users_by_address = {u["address"]: u for u in store.all_users()}
     title = f"🧾 <b>Previous Transactions —</b> {display_name(user_row, address)}"
     if total == 0:
         text = f"{title}\n<blockquote><i>No transactions yet.</i></blockquote>"
@@ -1123,9 +1478,9 @@ def tx_history_text(user_row: dict, page: int) -> tuple[str, InlineKeyboardMarku
                 else TOKENS[tx["token_symbol"]]["decimals"]
             amount = format_amount(int(tx["amount_wei"]), decimals)
             sender_row = (user_row if tx["from_addr"] == address
-                          else store.get_by_address(tx["from_addr"]))
+                          else users_by_address.get(tx["from_addr"]))
             receiver_row = (user_row if tx["to_addr"] == address
-                            else store.get_by_address(tx["to_addr"]))
+                            else users_by_address.get(tx["to_addr"]))
             list_lines.append(
                 f"<b>{party_name(sender_row)} sent "
                 f"{html.escape(amount)} {html.escape(tx['token_symbol'])} "
@@ -1256,8 +1611,30 @@ def start_health_server(port: Optional[int] = None) -> Optional[ThreadingHTTPSer
 
 # ---------------------------------------------------------------------- main
 
+async def _warm_up() -> None:
+    """Bot shuru hote hi peeche-peeche pool garam karo: pehle
+    command par TLS handshake / font load ka samay na lage."""
+    try:
+        await asyncio.gather(
+            rpc.warm_up(), tracker.rpc.warm_up(), live_history.warm_up(),
+            asyncio.to_thread(
+                render_profile_card, name="Warm", username=None,
+                pfp_bytes=None, usdt_balance="0", bnb_balance="0",
+                usdc_balance="0", total_volume="0",
+                volume_label="TOTAL VOLUME (USDT)", tx_count=0,
+                highest_amount="—", highest_line="No transactions yet"),
+            return_exceptions=True)
+    except Exception:
+        pass
+
+
 async def post_init(application: Application) -> None:
+    asyncio.create_task(_warm_up())
+
     async def send(group_id: int, text: str, tx_hash: str = None) -> None:
+        # Paisa hila hai — purana balance cache turant saaf, taaki
+        # agla /balance hamesha taaza aaye.
+        rpc.clear_balance_cache()
         # Message bas ek line; BscScan chhote button me.
         keyboard = None
         if tx_hash:
@@ -1279,7 +1656,7 @@ async def post_init(application: Application) -> None:
 
     application.bot_data["tracker_task"] = asyncio.create_task(
         tracker.run_forever(send, poll_seconds=POLL_SECONDS))
-    log.info("Tracker shuru: har %.0f sec me naye blocks check honge.", POLL_SECONDS)
+    log.info("Tracker shuru: har %.1f sec me naye blocks check honge.", POLL_SECONDS)
 
 
 async def post_shutdown(application: Application) -> None:
@@ -1302,7 +1679,9 @@ def build_application(token: Optional[str] = None) -> Application:
     app = (Application.builder().token(token or BOT_TOKEN)
            .concurrent_updates(True)
            .post_init(post_init).post_shutdown(post_shutdown).build())
-    app.add_handler(CommandHandler(["start", "help"], cmd_start))
+    app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler("end", cmd_end))
+    app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("link", cmd_link))
     app.add_handler(CommandHandler("unlink", cmd_unlink))
     app.add_handler(CommandHandler("balance", cmd_balance))
