@@ -49,11 +49,10 @@ from bsc import (
     InvalidAddress,
     RpcError,
     format_amount,
-    short_address,
     validate_address,
 )
 from store import Store
-from tracker import Tracker, display_name
+from tracker import Tracker, display_name, party_name
 
 logging.basicConfig(
     format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=logging.INFO)
@@ -76,8 +75,10 @@ RPC_URLS = [u.strip() for u in os.environ.get("BSC_RPC_URLS", "").split(",") if 
     or list(DEFAULT_RPC_URLS)
 
 store = Store(DB_PATH)
+# Balance aur tracker ke alag RPC client/connection pool: tracker ka
+# har-4-sec polling /balance ko slow na kare.
 rpc = BscRpc(RPC_URLS)
-tracker = Tracker(rpc, store, default_group_id=GROUP_ID)
+tracker = Tracker(BscRpc(RPC_URLS), store, default_group_id=GROUP_ID)
 
 TX_PAGE_SIZE = 5
 _cooldowns: dict[int, float] = {}
@@ -175,14 +176,15 @@ def balance_keyboard(telegram_id: int, address: str) -> InlineKeyboardMarkup:
 
 
 def format_balances(title: str, address: str, balances: dict[str, int]) -> str:
-    # format_amount dust balance par "<0.000001" deta hai — escape na
-    # karo to "<" HTML tag ban ke parse tod deta hai (live bug).
-    lines = [title, f"<code>{html.escape(address)}</code>", ""]
+    # Clean aur chhota: naam + teen line, bas. format_amount dust
+    # balance par "<0.000001" deta hai — escape na karo to "<" HTML
+    # tag ban ke parse tod deta hai (live bug).
+    lines = [title]
     lines.append(
-        f"🟡 <b>BNB:</b> {html.escape(format_amount(balances['BNB'], NATIVE_DECIMALS))}")
+        f"BNB: {html.escape(format_amount(balances['BNB'], NATIVE_DECIMALS))}")
     for symbol, token in TOKENS.items():
         lines.append(
-            f"💵 <b>{html.escape(symbol)}:</b> "
+            f"{html.escape(symbol)}: "
             f"{html.escape(format_amount(balances[symbol], token['decimals']))}")
     return "\n".join(lines)
 
@@ -205,39 +207,98 @@ async def show_balance(update: Update, user_row: dict) -> None:
                             "⚠️ Something went wrong. "
                             "Please try again in a little while.")
         return
-    title = f"💰 <b>{display_name(user_row, address)} — Balance</b>"
+    title = f"💰 <b>{display_name(user_row, address)}</b>"
     await edit_or_reply(update, placeholder,
                         format_balances(title, address, balances),
                         keyboard=balance_keyboard(user_row["telegram_id"], address))
 
 
+def _entity_text(text: str, entity) -> str:
+    """Entity ka text nikalo. Telegram ke offset/length UTF-16 code
+    units me hote hain, Python ke character index se alag pad sakte
+    hain jab pehle emoji ho — isliye UTF-16 se kaato."""
+    raw = text.encode("utf-16-le")
+    start = entity.offset * 2
+    end = start + entity.length * 2
+    return raw[start:end].decode("utf-16-le", errors="ignore")
+
+
+def _row_or_error(telegram_id: int, name: Optional[str] = None):
+    row = store.get_by_id(telegram_id)
+    if row:
+        return row, None
+    who = f"{html.escape(name)} " if name else "That user "
+    return None, (f"{who}hasn't linked an address yet. "
+                  f"Ask them to send: <code>/link 0x...</code>")
+
+
 def resolve_balance_target(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Return (user_row | None, error_text | None).
 
-    Priority: reply-to user > @mention / text_mention > 0x address arg > sender.
+    Priority: reply-to user > @mention / text_mention > 0x address arg
+    > sender. Sakht niyam (26 Dec 2026 live bug): reply ya tag diya hai
+    to jawab usi bande ka hoga ya saaf error — sender ke apne balance
+    par chup-chaap fallback kabhi nahi. Pehle reply_to_message hai par
+    from_user nahi (privacy mode / anonymous admin) ya bare username
+    arg aane par code sender par gir jata tha, isliye group me reply/
+    tag par apna hi balance aa raha tha.
     """
     msg = update.effective_message
     sender = update.effective_user
 
-    if msg.reply_to_message and msg.reply_to_message.from_user:
-        target = msg.reply_to_message.from_user
+    # 1) Reply: reply hai to target wahi banda hai, har haal me.
+    reply_msg = getattr(msg, "reply_to_message", None)
+    if reply_msg is not None:
+        target = getattr(reply_msg, "from_user", None)
+        if target is None:
+            return None, ("I can't see who you replied to. "
+                          "Use <code>/balance @username</code> instead.")
         if target.is_bot:
             return None, "Bots don't have a balance 😄 Reply to a member's message instead."
-        row = store.get_by_id(target.id)
-        if not row:
-            name = f"@{target.username}" if target.username else target.first_name
-            return None, (f"{html.escape(name)} has not linked an address yet. "
-                          f"Ask them to send: <code>/link 0x...</code>")
-        return row, None
+        name = f"@{target.username}" if target.username else target.first_name
+        return _row_or_error(target.id, name)
 
-    # @username mention or direct address in the command text
+    bot_username = ""
+    bot = getattr(context, "bot", None)
+    if bot is not None and getattr(bot, "username", None):
+        bot_username = bot.username.lower()
+
+    # 2) Mention entities seedha message se: @username (mention) aur
+    #    bina-username wale user ka tag (text_mention).
+    text = getattr(msg, "text", None) or getattr(msg, "caption", None) or ""
+    entities = (getattr(msg, "entities", None)
+                or getattr(msg, "caption_entities", None) or [])
+    for entity in entities:
+        if entity.type == "text_mention" and getattr(entity, "user", None):
+            target = entity.user
+            if target.is_bot:
+                return None, "Bots don't have a balance 😄"
+            name = (f"@{target.username}" if target.username
+                    else target.first_name)
+            return _row_or_error(target.id, name)
+        if entity.type == "mention" and text:
+            mentioned = _entity_text(text, entity).strip()
+            if mentioned.lstrip("@").lower() == bot_username:
+                continue  # bot ka apna tag, target nahi hai
+            row = store.get_by_username(mentioned)
+            if not row:
+                return None, (f"{html.escape(mentioned)} hasn't linked "
+                              f"an address yet (or the username is wrong).")
+            return row, None
+
+    # 3) Command args: @username, bare username, ya direct 0x address.
     for arg in context.args or []:
-        arg = arg.strip()
-        if arg.startswith("@"):
+        arg = arg.strip().strip(",")
+        if not arg:
+            continue
+        if arg.startswith("@") or re.fullmatch(r"[A-Za-z0-9_]{3,32}", arg):
+            if arg.lstrip("@").lower() == bot_username:
+                continue
             row = store.get_by_username(arg)
             if not row:
-                return None, (f"{html.escape(arg)} has no linked address "
-                              f"(or the username is wrong).")
+                shown = arg if arg.startswith("@") else f"@{arg}"
+                return None, (f"{html.escape(shown)} hasn't linked an "
+                              f"address yet (or the username is wrong).")
             return row, None
         if arg.lower().startswith("0x"):
             try:
@@ -247,15 +308,11 @@ def resolve_balance_target(update: Update, context: ContextTypes.DEFAULT_TYPE):
             row = store.get_by_address(address) or {
                 "telegram_id": sender.id, "username": None, "address": address}
             return row, None
+        return None, ("I didn't understand that. Use <code>/balance</code>, "
+                      "reply to a member with <code>/balance</code>, or "
+                      "<code>/balance @username</code>.")
 
-    # text_mention entity (user without a public username)
-    for entity in msg.entities or []:
-        if entity.type == "text_mention" and entity.user:
-            row = store.get_by_id(entity.user.id)
-            if not row:
-                return None, "That user has not linked an address yet."
-            return row, None
-
+    # 4) Kuch nahi diya: sender ka apna balance.
     row = store.get_by_id(sender.id)
     if not row:
         return None, ("You have not linked an address yet. Send this first:\n"
@@ -364,12 +421,12 @@ async def cmd_housebalance(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         return
     totals = {name: sum(b[name] for b in all_balances)
               for name in ["BNB"] + list(TOKENS)}
-    lines = [f"🏠 <b>House Balance</b> ({len(users)} linked addresses)", ""]
+    lines = [f"🏠 <b>House Balance</b> ({len(users)} linked)"]
     lines.append(
-        f"🟡 <b>BNB:</b> {html.escape(format_amount(totals['BNB'], NATIVE_DECIMALS))}")
+        f"BNB: {html.escape(format_amount(totals['BNB'], NATIVE_DECIMALS))}")
     for symbol, token in TOKENS.items():
         lines.append(
-            f"💵 <b>{html.escape(symbol)}:</b> "
+            f"{html.escape(symbol)}: "
             f"{html.escape(format_amount(totals[symbol], token['decimals']))}")
     await edit_or_reply(update, placeholder, "\n".join(lines))
 
@@ -382,28 +439,27 @@ def tx_history_text(user_row: dict, page: int) -> tuple[str, InlineKeyboardMarku
     pages_total = max(1, (total + TX_PAGE_SIZE - 1) // TX_PAGE_SIZE)
     page = min(max(0, page), pages_total - 1)
     rows = store.txs_for_address(address, TX_PAGE_SIZE, page * TX_PAGE_SIZE)
-    title = f"🧾 <b>{display_name(user_row, address)} — Previous Transactions</b>"
+    title = f"🧾 <b>Previous Transactions — {display_name(user_row, address)}</b>"
     if total == 0:
-        text = (f"{title}\n\nNo transactions tracked yet. "
-                f"Transactions will appear here once tracking starts.\n"
-                f"For older history, check BscScan 👇")
+        text = f"{title}\nNo transactions yet."
     else:
-        lines = [title, ""]
+        # Notification jaisa hi simple format, ek line per transaction:
+        # @abc sent 50 USDT to @def / ... to Anonymous Wallet
+        lines = [title]
         for tx in rows:
-            incoming = tx["to_addr"] == address
-            arrow = "📥 +" if incoming else "📤 −"
-            other = tx["from_addr"] if incoming else tx["to_addr"]
             decimals = NATIVE_DECIMALS if tx["kind"] == "native" \
                 else TOKENS[tx["token_symbol"]]["decimals"]
             amount = format_amount(int(tx["amount_wei"]), decimals)
-            link = BSCSCAN_TX.format(tx_hash=tx["tx_hash"])
+            sender_row = (user_row if tx["from_addr"] == address
+                          else store.get_by_address(tx["from_addr"]))
+            receiver_row = (user_row if tx["to_addr"] == address
+                            else store.get_by_address(tx["to_addr"]))
             lines.append(
-                f"{arrow}<b>{html.escape(amount)} {html.escape(tx['token_symbol'])}</b> "
-                f"{'from' if incoming else 'to'} "
-                f"<code>{html.escape(short_address(other))}</code> "
-                f'· <a href="{html.escape(link, quote=True)}">tx</a>')
+                f"{party_name(sender_row)} sent "
+                f"{html.escape(amount)} {html.escape(tx['token_symbol'])} "
+                f"to {party_name(receiver_row)}")
         pages = (total + TX_PAGE_SIZE - 1) // TX_PAGE_SIZE
-        lines += ["", f"Page {page + 1}/{pages}"]
+        lines.append(f"Page {page + 1}/{pages}")
         text = "\n".join(lines)
 
     nav = []
@@ -527,17 +583,24 @@ def start_health_server(port: Optional[int] = None) -> Optional[ThreadingHTTPSer
 # ---------------------------------------------------------------------- main
 
 async def post_init(application: Application) -> None:
-    async def send(group_id: int, text: str) -> None:
+    async def send(group_id: int, text: str, tx_hash: str = None) -> None:
+        # Message bas ek line; BscScan chhote button me.
+        keyboard = None
+        if tx_hash:
+            keyboard = InlineKeyboardMarkup([[
+                InlineKeyboardButton(
+                    "View Transaction",
+                    url=BSCSCAN_TX.format(tx_hash=tx_hash))]])
         try:
             await application.bot.send_message(
                 group_id, text, parse_mode=ParseMode.HTML,
-                disable_web_page_preview=True)
+                reply_markup=keyboard, disable_web_page_preview=True)
         except BadRequest as exc:
             if not _is_parse_error(exc):
                 raise
             log.warning("HTML parse error, plain text notification: %s", exc)
             await application.bot.send_message(
-                group_id, plain_text(text),
+                group_id, plain_text(text), reply_markup=keyboard,
                 disable_web_page_preview=True)
 
     application.bot_data["tracker_task"] = asyncio.create_task(
