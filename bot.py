@@ -7,6 +7,8 @@ Commands:
                      (kisi ke message par reply karke /balance = uska balance,
                       /balance @username = us bande ka balance)
   /housebalance      group ke saare linked addresses ka total
+  /calculate         Lifetime / Today — kisne kisko kitna bheja, sirf TOTAL
+  /history           Today / Lifetime — har transaction 1-1 detailed list
 
 Token sirf environment variable BOT_TOKEN se aata hai — code me kabhi nahi.
 
@@ -24,6 +26,7 @@ import os
 import re
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Optional
 from urllib.parse import urlparse
@@ -71,10 +74,17 @@ try:
 except ValueError:
     raise SystemExit("GROUP_ID number aur POLL_SECONDS seconds me hona chahiye (.env check karo).")
 DB_PATH = os.environ.get("DB_PATH", "bot.db")
+# DATABASE_URL set hai to data bahar wale Postgres (Supabase free) me
+# rahega — Render par code edit/redeploy/restart ho to bhi /link aur
+# history kabhi nahi udegi. Set nahi hai to purani SQLite file (bot.db),
+# jo Render free par redeploy me ud sakti hai. README dekho.
+DATABASE_URL = os.environ.get("DATABASE_URL", "").strip() or None
 RPC_URLS = [u.strip() for u in os.environ.get("BSC_RPC_URLS", "").split(",") if u.strip()] \
     or list(DEFAULT_RPC_URLS)
 
-store = Store(DB_PATH)
+store = Store(DB_PATH, database_url=DATABASE_URL)
+log.info("Data backend: %s", "Postgres (DATABASE_URL)" if DATABASE_URL
+         else "SQLite file (bot.db) — redeploy par data ud sakta hai")
 # Balance aur tracker ke alag RPC client/connection pool: tracker ka
 # har-4-sec polling /balance ko slow na kare.
 rpc = BscRpc(RPC_URLS)
@@ -330,6 +340,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 "• <b>Reply</b> to someone's message with <code>/balance</code> — their balance\n"
                 "• <code>/balance @username</code> — that user's balance\n"
                 "• <code>/housebalance</code> — total balance of the group\n"
+                "• <code>/calculate</code> — who sent how much to whom, totals only (Lifetime / Today)\n"
+                "• <code>/history</code> — every transaction, one by one (Today / Lifetime)\n"
                 "• <code>/unlink</code> — remove your address\n\n"
                 "Whenever money moves in or out of a linked address, "
                 "a notification will appear in the group automatically. 🔔")
@@ -429,6 +441,227 @@ async def cmd_housebalance(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             f"{html.escape(symbol)}: "
             f"{html.escape(format_amount(totals[symbol], token['decimals']))}")
     await edit_or_reply(update, placeholder, "\n".join(lines))
+
+
+# ------------------------------------------------------- calculate / history
+# /calculate = sirf TOTAL (jodi ke hisaab se, dono disha alag line).
+# /history   = DETAILED list, har transaction 1-1 alag line.
+# Dono me Lifetime / Today button, bina dobara command bheje switch.
+
+IST = timezone(timedelta(hours=5, minutes=30), name="IST")
+CALC_MAX_LINES = 30           # message Telegram limit me rahe
+HISTORY_PAGE_SIZE = 20        # ek message me 20 line, Telegram limit safe
+_TOKEN_ORDER = {"USDT": 0, "BNB": 1, "USDC": 2}
+_SEPARATOR = "━━━━━━━━━━━━━━"
+
+
+def ist_midnight_epoch(now: Optional[datetime] = None) -> int:
+    """Aaj ki IST aadhi-raat ka epoch — 'Today' yahin se shuru hota hai."""
+    now_ist = (now or datetime.now(timezone.utc)).astimezone(IST)
+    midnight = now_ist.replace(hour=0, minute=0, second=0, microsecond=0)
+    return int(midnight.timestamp())
+
+
+def _period_label(period: str) -> str:
+    return "Today" if period == "today" else "Lifetime"
+
+
+CALC_MENU_TEXT = ("🧮 <b>Transfer Totals</b>\n"
+                  f"{_SEPARATOR}\n"
+                  "Who sent how much to whom — totals only.\n"
+                  "Choose a period:")
+
+HISTORY_MENU_TEXT = ("🧾 <b>Transaction History</b>\n"
+                     f"{_SEPARATOR}\n"
+                     "Every transaction, one by one.\n"
+                     "Choose a period:")
+
+
+def _period_buttons(prefix: str, active: Optional[str] = None,
+                    page_suffix: bool = False) -> list:
+    """Lifetime / Today ke do button; active wale par ✓ nishan."""
+    def label(period: str, icon: str) -> str:
+        return f"✓ {icon} {_period_label(period)}" if period == active \
+            else f"{icon} {_period_label(period)}"
+
+    def data(period: str) -> str:
+        return f"{prefix}:{period}:0" if page_suffix else f"{prefix}:{period}"
+
+    return [InlineKeyboardButton(label("lifetime", "♾️"),
+                                 callback_data=data("lifetime")),
+            InlineKeyboardButton(label("today", "📅"),
+                                 callback_data=data("today"))]
+
+
+def calculate_keyboard(active: Optional[str] = None) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([_period_buttons("calc", active)])
+
+
+def history_menu_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [_period_buttons("hist", page_suffix=True)])
+
+
+def history_keyboard(period: str, page: int,
+                     pages_total: int) -> InlineKeyboardMarkup:
+    rows = []
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton(
+            "⬅️ Prev", callback_data=f"hist:{period}:{page - 1}"))
+    if page + 1 < pages_total:
+        nav.append(InlineKeyboardButton(
+            "Next ➡️", callback_data=f"hist:{period}:{page + 1}"))
+    if nav:
+        rows.append(nav)
+    rows.append(_period_buttons("hist", active=period, page_suffix=True))
+    return InlineKeyboardMarkup(rows)
+
+
+def _token_decimals(symbol: str) -> int:
+    if symbol == "BNB":
+        return NATIVE_DECIMALS
+    token = TOKENS.get(symbol)
+    return token["decimals"] if token else 18
+
+
+def _money(amount_wei: int, symbol: str) -> str:
+    """Bold amount, escape ke saath — dust amount "<0.000001" ka "<"
+    HTML tag ban ke parse na tode (live bug)."""
+    amount = format_amount(int(amount_wei), _token_decimals(symbol))
+    return f"<b>{html.escape(amount)} {html.escape(symbol)}</b>"
+
+
+def calculate_text(period: str) -> str:
+    """/calculate: sirf total — ek line per (sender → receiver) jodi,
+    dono disha alag-alag line (@A → @B aur @B → @A kabhi jodte nahi),
+    token alag-alag, aakhir me har token ka grand total. Sirf tracker
+    ki dekhi hui (DB me saved) transactions ginti me aati hain."""
+    since = ist_midnight_epoch() if period == "today" else None
+    rows = store.transfer_totals(since)
+    title = f"🧮 <b>{_period_label(period)} Transfer Totals</b>"
+    if not rows:
+        return "\n".join([title, _SEPARATOR, "<i>" + (
+            "No transfers recorded today." if period == "today"
+            else "No transfers recorded yet.") + "</i>"])
+    users_by_address = {u["address"]: u for u in store.all_users()}
+    rows.sort(key=lambda r: (_TOKEN_ORDER.get(r["token_symbol"], 9),
+                             -r["amount_wei"]))
+    lines = [title, _SEPARATOR]
+    for row in rows[:CALC_MAX_LINES]:
+        lines.append(
+            f"{party_name(users_by_address.get(row['from_addr']))} → "
+            f"{party_name(users_by_address.get(row['to_addr']))}: "
+            f"{_money(row['amount_wei'], row['token_symbol'])}")
+    if len(rows) > CALC_MAX_LINES:
+        lines.append(f"<i>+ {len(rows) - CALC_MAX_LINES} more pairs</i>")
+    grand: dict[str, int] = {}
+    for row in rows:
+        grand[row["token_symbol"]] = \
+            grand.get(row["token_symbol"], 0) + row["amount_wei"]
+    lines.append(_SEPARATOR)
+    for symbol in sorted(grand, key=lambda s: _TOKEN_ORDER.get(s, 9)):
+        lines.append(f"🏆 <b>Grand Total:</b> {_money(grand[symbol], symbol)}")
+    return "\n".join(lines)
+
+
+def history_text(period: str, page: int) -> tuple[str, InlineKeyboardMarkup]:
+    """/history: detailed list — har transaction 1-1 alag line, total
+    jod ke nahi, sabse nayi upar:
+    • @abc sent 50 USDT to @def · 26 Dec, 9:41 PM"""
+    since = ist_midnight_epoch() if period == "today" else None
+    total = store.history_count(since)
+    pages_total = max(1, (total + HISTORY_PAGE_SIZE - 1) // HISTORY_PAGE_SIZE)
+    page = min(max(0, page), pages_total - 1)
+    title = f"🧾 <b>Transaction History — {_period_label(period)}</b>"
+    if total == 0:
+        text = "\n".join([title, _SEPARATOR, "<i>" + (
+            "No transactions recorded today." if period == "today"
+            else "No transactions recorded yet.") + "</i>"])
+        return text, history_keyboard(period, page, pages_total)
+    rows = store.history_page(since, HISTORY_PAGE_SIZE,
+                              page * HISTORY_PAGE_SIZE)
+    users_by_address = {u["address"]: u for u in store.all_users()}
+    lines = [title, _SEPARATOR]
+    for tx in rows:
+        line = (f"• {party_name(users_by_address.get(tx['from_addr']))} sent "
+                f"{_money(tx['amount_wei'], tx['token_symbol'])} "
+                f"to {party_name(users_by_address.get(tx['to_addr']))}")
+        seen_at = tx.get("seen_at")
+        if seen_at:
+            when = datetime.fromtimestamp(int(seen_at), IST)
+            line += " · <i>" + when.strftime("%d %b, %I:%M %p").lstrip("0") + "</i>"
+        lines.append(line)
+    lines.append(_SEPARATOR)
+    lines.append(f"<i>Page {page + 1}/{pages_total} · "
+                 f"{total} transactions · Newest first</i>")
+    return "\n".join(lines), history_keyboard(period, page, pages_total)
+
+
+async def cmd_calculate(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await reply(update, CALC_MENU_TEXT, keyboard=calculate_keyboard())
+
+
+async def cmd_history(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await reply(update, HISTORY_MENU_TEXT, keyboard=history_menu_keyboard())
+
+
+async def _edit_menu(query, text: str,
+                     keyboard: InlineKeyboardMarkup) -> None:
+    """Wahi message nayi list/menu me badal do; HTML parse error ho to
+    plain text me bhej do, user kabhi atka na rahe."""
+    try:
+        await query.edit_message_text(
+            text, parse_mode=ParseMode.HTML, reply_markup=keyboard,
+            disable_web_page_preview=True)
+    except BadRequest as exc:
+        if _is_parse_error(exc):
+            log.warning("HTML parse error, plain text edit: %s", exc)
+            await query.edit_message_text(
+                plain_text(text), reply_markup=keyboard,
+                disable_web_page_preview=True)
+        elif "not modified" not in str(exc).lower():
+            raise
+    except TelegramError as exc:
+        if "not modified" not in str(exc).lower():
+            raise
+
+
+async def on_calculate_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/calculate aur /history dono ke button yahin handle hote hain.
+    Purane (Full History wale) callback bhi chalte rahein taaki group
+    me pade purane message ke button marein to jawab mile."""
+    query = update.callback_query
+    await query.answer()
+    parts = (query.data or "").split(":")
+    # calc:menu | calc:lifetime | calc:today
+    # hist:menu | hist:lifetime:PAGE | hist:today:PAGE
+    # purane: calc:history | calc:hist:lifetime:PAGE | calc:hist:today:PAGE
+    if parts in (["calc", "history"], ["hist", "menu"]):
+        await _edit_menu(query, HISTORY_MENU_TEXT, history_menu_keyboard())
+        return
+    if len(parts) == 4 and parts[:2] == ["calc", "hist"]:
+        parts = ["hist", parts[2], parts[3]]
+    if len(parts) == 3 and parts[0] == "hist" \
+            and parts[1] in ("lifetime", "today"):
+        try:
+            page = max(0, int(parts[2]))
+        except ValueError:
+            page = 0
+        text, keyboard = history_text(parts[1], page)
+        await _edit_menu(query, text, keyboard)
+        return
+    if len(parts) == 2 and parts[0] == "calc" \
+            and parts[1] in ("lifetime", "today"):
+        await _edit_menu(query, calculate_text(parts[1]),
+                         calculate_keyboard(active=parts[1]))
+        return
+    if parts == ["hist", "menu"] or (parts and parts[0] == "hist"):
+        await _edit_menu(query, HISTORY_MENU_TEXT, history_menu_keyboard())
+        return
+    # calc:menu aur koi bhi purana/anjaan callback — calculate menu par.
+    await _edit_menu(query, CALC_MENU_TEXT, calculate_keyboard())
+
 
 
 # ------------------------------------------------------- previous transactions
@@ -633,7 +866,10 @@ def build_application(token: Optional[str] = None) -> Application:
     app.add_handler(CommandHandler("unlink", cmd_unlink))
     app.add_handler(CommandHandler("balance", cmd_balance))
     app.add_handler(CommandHandler("housebalance", cmd_housebalance))
+    app.add_handler(CommandHandler("calculate", cmd_calculate))
+    app.add_handler(CommandHandler("history", cmd_history))
     app.add_handler(CallbackQueryHandler(on_tx_button, pattern=r"^tx:"))
+    app.add_handler(CallbackQueryHandler(on_calculate_button, pattern=r"^(calc|hist):"))
     app.add_error_handler(on_error)
     return app
 
