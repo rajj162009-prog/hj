@@ -17,6 +17,8 @@ import threading
 import time
 from typing import Callable, Optional
 
+from bsc import meets_min_tx_amount
+
 _SQLITE_SCHEMA = [
     """
     CREATE TABLE IF NOT EXISTS users (
@@ -281,6 +283,16 @@ class Store:
                 self._conn.rollback()
                 return False
 
+    @staticmethod
+    def _visible_tx(row) -> bool:
+        """MIN_TX_AMOUNT (0.01) se kam wali transaction kahin show nahi
+        hoti. Filter dikhate waqt lagta hai, isliye DB me pehle se saved
+        purani chhoti transactions bhi list/total me nahi aati. Nayi
+        chhoti transaction DB me save rehti hai (dedupe aur baad me
+        threshold badle to kaam aayegi), bas dikhti nahi."""
+        return meets_min_tx_amount(int(row["amount_wei"]),
+                                   symbol=row["token_symbol"])
+
     def txs_for_address(self, address: str, limit: int = 5, offset: int = 0) -> list[dict]:
         with self._lock:
             rows = self._execute(
@@ -288,26 +300,28 @@ class Store:
                 SELECT * FROM observed_txs
                 WHERE from_addr = ? OR to_addr = ?
                 ORDER BY block_number DESC, id DESC
-                LIMIT ? OFFSET ?
                 """,
-                (address, address, limit, offset),
+                (address, address),
             ).fetchall()
-            return [dict(r) for r in rows]
+        visible = [dict(r) for r in rows if self._visible_tx(r)]
+        return visible[offset:offset + limit]
 
     def tx_count_for_address(self, address: str) -> int:
         with self._lock:
-            row = self._execute(
-                "SELECT COUNT(*) AS c FROM observed_txs WHERE from_addr = ? OR to_addr = ?",
+            rows = self._execute(
+                "SELECT token_symbol, amount_wei FROM observed_txs "
+                "WHERE from_addr = ? OR to_addr = ?",
                 (address, address),
-            ).fetchone()
-            return int(row["c"])
+            ).fetchall()
+        return sum(1 for r in rows if self._visible_tx(r))
 
     def transfer_totals(self, since_epoch: Optional[int] = None) -> list[dict]:
         """/calculate ke liye: har (sender, receiver, token) jodi ka kul
         amount. Amount text me hai aur int64 se bada ho sakta hai, isliye
         jod Python me hota hai, SQL SUM me nahi. since_epoch diya ho to
         sirf uske baad dekhi gayi transactions (Today ke liye IST
-        aadhi-raat ka epoch bot bhejta hai)."""
+        aadhi-raat ka epoch bot bhejta hai). 0.01 se kam wali
+        transactions total me nahi ginti."""
         with self._lock:
             if since_epoch is None:
                 rows = self._execute(
@@ -320,6 +334,8 @@ class Store:
                     (int(since_epoch),)).fetchall()
         totals: dict[tuple, dict] = {}
         for row in rows:
+            if not self._visible_tx(row):
+                continue
             key = (row["from_addr"], row["to_addr"], row["token_symbol"])
             entry = totals.get(key)
             if entry is None:
@@ -334,45 +350,36 @@ class Store:
             entry["tx_count"] += 1
         return list(totals.values())
 
-    def history_count(self, since_epoch: Optional[int] = None) -> int:
-        """/history me kul kitni transactions hain (pagination ke liye).
-        since_epoch diya ho to sirf uske baad ki (Today)."""
-        with self._lock:
-            if since_epoch is None:
-                row = self._execute(
-                    "SELECT COUNT(*) AS c FROM observed_txs").fetchone()
-            else:
-                row = self._execute(
-                    "SELECT COUNT(*) AS c FROM observed_txs WHERE seen_at >= ?",
-                    (int(since_epoch),)).fetchone()
-            return int(row["c"])
-
-    def history_page(self, since_epoch: Optional[int] = None,
-                     limit: int = 20, offset: int = 0) -> list[dict]:
-        """/history: har transaction alag row, sabse
-        nayi upar. since_epoch diya ho to sirf uske baad ki (Today ke
-        liye IST aadhi-raat ka epoch bot bhejta hai)."""
+    def _history_rows(self, since_epoch: Optional[int]) -> list[dict]:
+        """Saari visible (0.01+) history rows, sabse nayi upar."""
         with self._lock:
             if since_epoch is None:
                 rows = self._execute(
                     """
                     SELECT * FROM observed_txs
                     ORDER BY seen_at DESC, block_number DESC, id DESC
-                    LIMIT ? OFFSET ?
-                    """,
-                    (limit, offset),
-                ).fetchall()
+                    """).fetchall()
             else:
                 rows = self._execute(
                     """
                     SELECT * FROM observed_txs
                     WHERE seen_at >= ?
                     ORDER BY seen_at DESC, block_number DESC, id DESC
-                    LIMIT ? OFFSET ?
                     """,
-                    (int(since_epoch), limit, offset),
-                ).fetchall()
-            return [dict(r) for r in rows]
+                    (int(since_epoch),)).fetchall()
+        return [dict(r) for r in rows if self._visible_tx(r)]
+
+    def history_count(self, since_epoch: Optional[int] = None) -> int:
+        """/history me kul kitni visible transactions hain (pagination
+        ke liye). since_epoch diya ho to sirf uske baad ki (Today)."""
+        return len(self._history_rows(since_epoch))
+
+    def history_page(self, since_epoch: Optional[int] = None,
+                     limit: int = 20, offset: int = 0) -> list[dict]:
+        """/history: har visible transaction alag row, sabse nayi upar.
+        since_epoch diya ho to sirf uske baad ki (Today ke liye IST
+        aadhi-raat ka epoch bot bhejta hai)."""
+        return self._history_rows(since_epoch)[offset:offset + limit]
 
     # ---------------------------------------------------------------- state
 
