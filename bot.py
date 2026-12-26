@@ -10,6 +10,8 @@ Commands:
   /track 0x...       kisi bhi wallet ka balance (link/save nahi hota)
   /calculate         Lifetime / Today — kisne kisko kitna bheja, sirf TOTAL
   /history           Today / Lifetime — har transaction 1-1 detailed list
+  /profile           apna profile card photo (pfp, balance, highest tx)
+                     (reply/@username se us bande ka card)
 
 Token sirf environment variable BOT_TOKEN se aata hai — code me kabhi nahi.
 
@@ -21,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import html
+import io
 import json
 import logging
 import os
@@ -33,7 +36,7 @@ from typing import Optional
 from urllib.parse import urlparse
 
 from dotenv import load_dotenv
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, Update
 from telegram.constants import ParseMode
 from telegram.error import BadRequest, TelegramError
 from telegram.ext import (
@@ -56,6 +59,7 @@ from bsc import (
     short_address,
     validate_address,
 )
+from profile_card import render_profile_card
 from store import Store
 from tracker import Tracker, display_name, party_name
 
@@ -194,7 +198,7 @@ def balance_keyboard(telegram_id: int, address: str) -> InlineKeyboardMarkup:
 
 def format_balances(title: str, address: str, balances: dict[str, int]) -> str:
     # Clean aur chhota: naam + teen line, bas. format_amount dust
-    # balance par "<0.000001" deta hai — escape na karo to "<" HTML
+    # balance par "<0.01" deta hai — escape na karo to "<" HTML
     # tag ban ke parse tod deta hai (live bug).
     # Design (Raj, 27 Dec): title bold, balance lines quote block me
     # poori bold — group me ek nazar me saaf dikhe.
@@ -243,9 +247,16 @@ def _entity_text(text: str, entity) -> str:
     return raw[start:end].decode("utf-16-le", errors="ignore")
 
 
-def _row_or_error(telegram_id: int, name: Optional[str] = None):
+def _row_or_error(telegram_id: int, name: Optional[str] = None,
+                  first_name: Optional[str] = None,
+                  username: Optional[str] = None):
     row = store.get_by_id(telegram_id)
     if row:
+        # /profile card ke liye asli naam/username saath rakho.
+        if first_name:
+            row["first_name"] = first_name
+        if username:
+            row["username"] = username
         return row, None
     who = f"{html.escape(name)} " if name else "That user "
     return None, (f"<b>{who}hasn't linked an address yet.</b>\n"
@@ -278,7 +289,8 @@ def resolve_balance_target(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if target.is_bot:
             return None, "<b>Bots don't have a balance 😄</b>\n<blockquote>Reply to a member's message instead.</blockquote>"
         name = f"@{target.username}" if target.username else target.first_name
-        return _row_or_error(target.id, name)
+        return _row_or_error(target.id, name, target.first_name,
+                             target.username)
 
     bot_username = ""
     bot = getattr(context, "bot", None)
@@ -297,7 +309,8 @@ def resolve_balance_target(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 return None, "<b>Bots don't have a balance 😄</b>"
             name = (f"@{target.username}" if target.username
                     else target.first_name)
-            return _row_or_error(target.id, name)
+            return _row_or_error(target.id, name, target.first_name,
+                                 target.username)
         if entity.type == "mention" and text:
             mentioned = _entity_text(text, entity).strip()
             if mentioned.lstrip("@").lower() == bot_username:
@@ -343,6 +356,9 @@ def resolve_balance_target(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return None, ("<b>You have not linked an address yet.</b>\n"
                       "<blockquote>Send this first:\n"
                       "<code>/link 0xYourBEP20Address</code></blockquote>")
+    row["first_name"] = sender.first_name
+    if sender.username:
+        row["username"] = sender.username
     return row, None
 
 
@@ -360,6 +376,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 "• <code>/track 0x...</code> — <b>check any wallet's balance</b>\n"
                 "• <code>/calculate</code> — <b>who sent how much to whom, totals only (Lifetime / Today)</b>\n"
                 "• <code>/history</code> — <b>every transaction, one by one (Today / Lifetime)</b>\n"
+                "• <code>/profile</code> — <b>your profile card photo (pfp, balance, highest transaction)</b>\n"
                 "• <code>/unlink</code> — <b>remove your address</b>"
                 "</blockquote>\n"
                 "<i>Whenever money moves in or out of a linked address, "
@@ -589,7 +606,7 @@ def _token_decimals(symbol: str) -> int:
 
 
 def _money(amount_wei: int, symbol: str) -> str:
-    """Escaped amount text — dust amount "<0.000001" ka "<" HTML tag
+    """Escaped amount text — dust amount "<0.01" ka "<" HTML tag
     ban ke parse na tode (live bug). Bold poori line par lagta hai,
     isliye yahan alag <b> nahi (nested bold se bacho)."""
     amount = format_amount(int(amount_wei), _token_decimals(symbol))
@@ -676,6 +693,194 @@ async def cmd_calculate(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
 async def cmd_history(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await reply(update, HISTORY_MENU_TEXT, keyboard=history_menu_keyboard())
+
+
+# ------------------------------------------------------------------ profile
+# /profile: chaudi (1280x640) photo card, Dark App design — asli pfp
+# gol ghare me, asli naam/username, asli balance, asli stats.
+# Fast: balance ki batch RPC aur pfp download parallel chalte hain,
+# pfp cache hoti hai, photo Pillow se halki banti hai.
+
+_PFP_CACHE: dict[int, tuple[float, Optional[bytes]]] = {}
+_PFP_TTL = 6 * 3600          # pfp 6 ghante cache
+_PFP_NEGATIVE_TTL = 30 * 60  # pfp na mile to 30 min baad phir try
+
+
+async def _fetch_pfp(bot, user_id: int) -> Optional[bytes]:
+    """User ki profile photo ke bytes, ya None (private/na ho to).
+    Cache ke saath — baar-baar download nahi hota."""
+    now = time.monotonic()
+    cached = _PFP_CACHE.get(user_id)
+    if cached:
+        ts, data = cached
+        ttl = _PFP_TTL if data else _PFP_NEGATIVE_TTL
+        if now - ts < ttl:
+            return data
+    data: Optional[bytes] = None
+    try:
+        photos = await bot.get_user_profile_photos(user_id, limit=1)
+        sizes = photos.photos[0] if photos and photos.photos else []
+        if sizes:
+            # Card me 208px chahiye — 320+ wala sabse chhota size lo,
+            # sabse bada download karke time barbaad mat karo.
+            pick = next((s for s in sizes if s.width >= 320), sizes[-1])
+            tg_file = await bot.get_file(pick.file_id)
+            data = bytes(await tg_file.download_as_bytearray())
+    except Exception:
+        log.warning("pfp download fail user %s", user_id, exc_info=True)
+        data = None
+    if len(_PFP_CACHE) > 500:
+        _PFP_CACHE.clear()
+    _PFP_CACHE[user_id] = (now, data)
+    return data
+
+
+def _plain_party(row: Optional[dict]) -> str:
+    if row and row.get("username"):
+        return "@" + row["username"]
+    if row:
+        return f"User {row['telegram_id']}"
+    return "Anonymous Wallet"
+
+
+def _profile_card_data(row: dict, balances: dict[str, int]) -> dict:
+    """Card par dikhne wali saari accurate values, formatted."""
+    address = row["address"]
+    stats = store.profile_stats(address)
+    volume = stats["volume_by_token"]
+    # Total volume: USDT mukhya hai; USDT volume na ho to sabse bade
+    # token ka volume uske naam ke saath (alag token kabhi jodte nahi).
+    if volume.get("USDT"):
+        vol_symbol, vol_raw = "USDT", volume["USDT"]
+    elif volume:
+        vol_symbol = max(volume, key=lambda s: volume[s] /
+                         (10 ** _token_decimals(s)))
+        vol_raw = volume[vol_symbol]
+    else:
+        vol_symbol, vol_raw = "USDT", 0
+    highest = stats["highest"]
+    if highest:
+        symbol = highest["token_symbol"]
+        amount = format_amount(int(highest["amount_wei"]),
+                               _token_decimals(symbol))
+        if highest["from_addr"] == address:
+            other = store.get_by_address(highest["to_addr"])
+            line = f"Highest: {amount} {symbol} sent to {_plain_party(other)}"
+        else:
+            other = store.get_by_address(highest["from_addr"])
+            line = (f"Highest: {amount} {symbol} received from "
+                    f"{_plain_party(other)}")
+        highest_amount = f"{amount} {symbol}"
+    else:
+        highest_amount = "—"
+        line = "No transactions yet"
+    return {
+        "name": row.get("first_name") or row.get("username")
+                or f"User {row['telegram_id']}",
+        "username": row.get("username"),
+        "usdt_balance": format_amount(balances["USDT"],
+                                      TOKENS["USDT"]["decimals"]),
+        "bnb_balance": format_amount(balances["BNB"], NATIVE_DECIMALS),
+        "usdc_balance": format_amount(balances["USDC"],
+                                      TOKENS["USDC"]["decimals"]),
+        "total_volume": format_amount(vol_raw, _token_decimals(vol_symbol)),
+        "volume_label": f"TOTAL VOLUME ({vol_symbol})",
+        "tx_count": stats["tx_count"],
+        "highest_amount": highest_amount,
+        "highest_line": line,
+    }
+
+
+def _profile_text_fallback(row: dict, balances: dict[str, int]) -> str:
+    """Photo na bane to text wala profile — chuppi kabhi nahi."""
+    data = _profile_card_data(row, balances)
+    title = "👤 <b>" + html.escape(data["name"]) + "</b>"
+    if data["username"]:
+        title += " <i>@" + html.escape(data["username"]) + "</i>"
+    return (title + "\n<blockquote>"
+            f"<b>USDT: {html.escape(data['usdt_balance'])}</b>\n"
+            f"<b>BNB: {html.escape(data['bnb_balance'])}</b>\n"
+            f"<b>USDC: {html.escape(data['usdc_balance'])}</b>\n"
+            f"<b>{html.escape(data['volume_label'].title())}: "
+            f"{html.escape(data['total_volume'])}</b>\n"
+            f"<b>Transactions: {data['tx_count']:,}</b>\n"
+            f"<b>{html.escape(data['highest_line'])}</b>"
+            "</blockquote>")
+
+
+async def cmd_profile(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    store.touch_username(user.id, user.username)
+    if on_cooldown(user.id):
+        await reply(update, "⏳ <b>Please wait a few seconds and try again</b> — "
+                            "<i>making the card takes a moment.</i>")
+        return
+    row, error = resolve_balance_target(update, context)
+    if error:
+        await reply(update, error)
+        return
+    # /profile sirf linked member ka banta hai — direct 0x address
+    # linked na ho to saaf error (pfp/naam uska hoga hi nahi).
+    if not store.get_by_address(row["address"]):
+        await reply(update, "<b>That wallet isn't linked to a member.</b>\n"
+                            "<blockquote>Use <code>/profile</code>, reply "
+                            "to a member with <code>/profile</code>, or "
+                            "<code>/profile @username</code>.</blockquote>")
+        return
+    placeholder = await reply(update, "⏳ <b>Making your card…</b>")
+    # Balance aur pfp parallel — ek dusre ka intezaar nahi, isliye fast.
+    balances_result, pfp_bytes = await asyncio.gather(
+        rpc.balances(row["address"]),
+        _fetch_pfp(context.bot, row["telegram_id"]),
+        return_exceptions=True)
+    if isinstance(balances_result, RpcError):
+        await edit_or_reply(update, placeholder,
+                            "⚠️ <b>The BSC network is not responding right now.</b>\n"
+                            "<i>Please try again in a minute.</i>")
+        return
+    if isinstance(balances_result, BaseException):
+        log.exception("profile balance me unexpected error",
+                      exc_info=balances_result)
+        await edit_or_reply(update, placeholder,
+                            "⚠️ <b>Something went wrong.</b>\n"
+                            "<i>Please try again in a little while.</i>")
+        return
+    if isinstance(pfp_bytes, BaseException):
+        pfp_bytes = None  # akshar wala avatar ban jayega
+    balances = balances_result
+    try:
+        data = _profile_card_data(row, balances)
+        png = await asyncio.to_thread(
+            render_profile_card, pfp_bytes=pfp_bytes, **data)
+    except Exception:
+        log.exception("profile card photo banane me error")
+        await edit_or_reply(update, placeholder,
+                            _profile_text_fallback(row, balances))
+        return
+    caption = "👤 <b>" + html.escape(data["name"]) + "</b>"
+    if data["username"]:
+        caption += " <i>@" + html.escape(data["username"]) + "</i>"
+    try:
+        # Placeholder hi photo ban jaye — ek hi message, saaf aur fast.
+        await placeholder.edit_media(
+            InputMediaPhoto(media=io.BytesIO(png), caption=caption,
+                            parse_mode=ParseMode.HTML))
+    except Exception:
+        log.warning("placeholder ko photo me badalna fail, photo bhej raha hu",
+                    exc_info=True)
+        try:
+            await update.effective_message.reply_photo(
+                photo=io.BytesIO(png), caption=caption,
+                parse_mode=ParseMode.HTML)
+        except Exception:
+            log.exception("profile photo bhejna fail")
+            await edit_or_reply(update, placeholder,
+                                _profile_text_fallback(row, balances))
+            return
+        try:
+            await placeholder.delete()
+        except Exception:
+            pass
 
 
 async def _edit_menu(query, text: str,
@@ -944,6 +1149,7 @@ def build_application(token: Optional[str] = None) -> Application:
     app.add_handler(CommandHandler("track", cmd_track))
     app.add_handler(CommandHandler("calculate", cmd_calculate))
     app.add_handler(CommandHandler("history", cmd_history))
+    app.add_handler(CommandHandler("profile", cmd_profile))
     app.add_handler(CallbackQueryHandler(on_tx_button, pattern=r"^tx:"))
     app.add_handler(CallbackQueryHandler(on_calculate_button, pattern=r"^(calc|hist):"))
     app.add_error_handler(on_error)
