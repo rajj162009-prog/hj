@@ -8,7 +8,7 @@ from __future__ import annotations
 import asyncio
 import itertools
 import re
-from decimal import Decimal, ROUND_DOWN, localcontext
+from decimal import Decimal, ROUND_CEILING, ROUND_DOWN, localcontext
 from typing import Any, Awaitable, Callable, Optional
 
 # ---------------------------------------------------------------- constants
@@ -32,6 +32,11 @@ TOKENS = {
 }
 NATIVE_SYMBOL = "BNB"
 NATIVE_DECIMALS = 18
+
+# Isse kam amount ki transaction bot me kahin show nahi hoti — na group
+# notification, na /history, na /calculate, na Previous Transactions.
+# Balance par iska koi asar nahi, wo hamesha poora (dust samet) dikhta hai.
+MIN_TX_AMOUNT = Decimal("0.01")
 
 # keccak256("Transfer(address,address,uint256)")
 TRANSFER_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
@@ -170,6 +175,29 @@ def topic_to_address(topic: str) -> str:
 
 
 # ------------------------------------------------------------------- amounts
+
+def min_tx_amount_raw(decimals: int = 18) -> int:
+    """MIN_TX_AMOUNT raw integer units me (jaise 18 decimals par 10**16).
+
+    Decimal se exact hisaab hai, float ki gadbad nahi. Decimals 2 se kam
+    hon to ceiling, taaki threshold se chhoti amount kabhi pass na ho.
+    """
+    scaled = MIN_TX_AMOUNT * (Decimal(10) ** decimals)
+    return int(scaled.to_integral_value(rounding=ROUND_CEILING))
+
+
+def meets_min_tx_amount(amount_raw: int, symbol: Optional[str] = None,
+                        decimals: Optional[int] = None) -> bool:
+    """True agar transaction dikhane layak hai (>= MIN_TX_AMOUNT)."""
+    if decimals is None:
+        if symbol == NATIVE_SYMBOL:
+            decimals = NATIVE_DECIMALS
+        elif symbol in TOKENS:
+            decimals = TOKENS[symbol]["decimals"]
+        else:
+            decimals = 18
+    return int(amount_raw) >= min_tx_amount_raw(decimals)
+
 
 def format_amount(raw: int, decimals: int = 18, max_dp: int = 6) -> str:
     """Format a raw integer amount, trimming trailing zeros.
