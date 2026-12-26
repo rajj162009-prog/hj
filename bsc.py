@@ -8,6 +8,8 @@ from __future__ import annotations
 import asyncio
 import itertools
 import re
+import time
+from datetime import datetime, timezone
 from decimal import Decimal, ROUND_CEILING, ROUND_DOWN, localcontext
 from typing import Any, Awaitable, Callable, Optional
 
@@ -45,6 +47,14 @@ BALANCE_OF_SELECTOR = "0x70a08231"  # balanceOf(address)
 BSCSCAN_TX = "https://bscscan.com/tx/{tx_hash}"
 BSCSCAN_ADDRESS = "https://bscscan.com/address/{address}"
 
+# /today ke liye live on-chain history ka free, keyless source.
+# BNBScan (bnbscan.com, BscScan se alag service) Etherscan-compatible
+# txlist/tokentx deta hai; 27 Dec 2026 live test me bina key ke
+# ~0.5 sec me jawab aaya, index chain tip se sirf ~8 block peeche tha
+# aur retained history 24 ghante se zyada purani thi. Public RPC par
+# 24 ghante ke eth_getLogs scan ki zaroorat nahi padti.
+BNBSCAN_API_URL = "https://bnbscan.com/api"
+
 _ADDRESS_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
 
 
@@ -54,6 +64,14 @@ class RpcError(Exception):
 
 class InvalidAddress(ValueError):
     pass
+
+
+class LiveHistoryError(Exception):
+    """Live on-chain history source failed or cannot prove coverage."""
+
+    def __init__(self, message: str, retryable: bool = False) -> None:
+        super().__init__(message)
+        self.retryable = retryable
 
 
 # ------------------------------------------------------------------- keccak
@@ -463,3 +481,257 @@ class BscRpc:
 
     async def get_receipt(self, tx_hash: str) -> Optional[dict]:
         return await self.call("eth_getTransactionReceipt", [tx_hash])
+
+
+# ---------------------------------------------------------- live history
+
+# Transport for the history client: (url, query params) -> decoded JSON.
+HistoryTransport = Callable[[str, dict], Awaitable[Any]]
+
+
+class BnbScanHistoryClient:
+    """Live last-24-hours transfers from BNBScan's keyless index.
+
+    Ye bot ke DB se bilkul nahi padhta: /today dabate hi address ki
+    native BNB transactions (txlist) aur USDT/USDC token transfers
+    (tokentx, contract filter ke saath) seedha on-chain index se aati
+    hain. Teeno feed parallel chalti hain, har feed page-by-page
+    (100/page) tab tak jaati hai jab tak 24 ghante ki seema paar na
+    ho jaye. Kul wait deadline se bandha hai; API fail, rate-limit ya
+    index coverage adhoori ho to LiveHistoryError — aadha hisaab
+    chup-chaap kabhi nahi dikhta.
+    """
+
+    def __init__(
+        self,
+        base_url: str = BNBSCAN_API_URL,
+        transport: Optional[HistoryTransport] = None,
+        request_timeout: float = 8.0,
+        page_size: int = 100,
+        max_pages: int = 20,
+    ) -> None:
+        self.base_url = (base_url or BNBSCAN_API_URL).rstrip("/")
+        self._transport = transport
+        self.request_timeout = request_timeout
+        self.page_size = max(1, int(page_size))
+        self.max_pages = max(1, int(max_pages))
+        self._client = None  # shared httpx.AsyncClient, lazily created
+
+    async def _default_transport(self, url: str, params: dict) -> Any:
+        import httpx  # lazy, BscRpc ki tarah
+
+        if self._client is None:
+            self._client = httpx.AsyncClient(
+                timeout=self.request_timeout, trust_env=False,
+                headers={"User-Agent": "telegram-balance-bot/1.0",
+                         "Accept": "application/json"},
+                limits=httpx.Limits(max_connections=10,
+                                    max_keepalive_connections=5))
+        resp = await self._client.get(url, params=params)
+        if resp.status_code == 429 or resp.status_code >= 500:
+            raise LiveHistoryError(
+                f"BNBScan HTTP {resp.status_code}", retryable=True)
+        resp.raise_for_status()
+        return resp.json()
+
+    def _send(self, url: str, params: dict) -> Awaitable[Any]:
+        if self._transport is not None:
+            return self._transport(url, params)
+        return self._default_transport(url, params)
+
+    async def _get(self, url: str, params: dict, deadline: float) -> dict:
+        """Ek GET, ek retry ke saath (network/429/5xx par), deadline
+        ke andar. Jawab hamesha dict; warna LiveHistoryError."""
+        last_error: Optional[Exception] = None
+        for attempt in range(2):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise LiveHistoryError("live history lookup timed out",
+                                       retryable=True)
+            try:
+                data = await asyncio.wait_for(
+                    self._send(url, params),
+                    timeout=min(self.request_timeout, remaining))
+            except LiveHistoryError as exc:
+                last_error = exc
+                if not exc.retryable:
+                    raise
+            except Exception as exc:  # network, timeout, HTTP, bad JSON
+                last_error = LiveHistoryError(str(exc) or type(exc).__name__,
+                                              retryable=True)
+            else:
+                if isinstance(data, dict):
+                    return data
+                last_error = LiveHistoryError("bad response from BNBScan",
+                                              retryable=True)
+            if attempt == 0:
+                await asyncio.sleep(min(0.5, max(
+                    0.0, deadline - time.monotonic())))
+        raise last_error or LiveHistoryError("live history lookup failed",
+                                             retryable=True)
+
+    @staticmethod
+    def _row_timestamp(row: dict) -> int:
+        try:
+            return int(row.get("timeStamp") or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    async def _fetch_feed(self, action: str, address: str, since_epoch: int,
+                          deadline: float,
+                          contract_address: Optional[str] = None,
+                          ) -> tuple[list[dict], Optional[int]]:
+        """Ek feed (txlist ya tokentx) ke 24h ke andar wale rows.
+
+        Return (rows, indexed_from_block). Page tab tak badhta hai jab
+        tak koi row seema se purani na mil jaye ya feed khatam na ho.
+        Hadd se zyada page lagein to adhoora hisaab dene ke bajaye
+        error — 4-5 dosto ke wallet par itni bheed hoti nahi.
+        """
+        rows: list[dict] = []
+        indexed_from: Optional[int] = None
+        for page in range(1, self.max_pages + 1):
+            params = {
+                "module": "account",
+                "action": action,
+                "address": address,
+                "startblock": 0,
+                "endblock": 999999999,
+                "page": page,
+                "offset": self.page_size,
+                "sort": "desc",
+            }
+            if contract_address:
+                params["contractaddress"] = contract_address
+            data = await self._get(self.base_url, params, deadline)
+            raw_indexed = data.get("indexedFromBlock")
+            if isinstance(raw_indexed, int):
+                indexed_from = raw_indexed
+            result = data.get("result")
+            if str(data.get("status")) != "1":
+                message = str(data.get("message") or result or "")
+                if isinstance(result, list) and not result:
+                    return rows, indexed_from  # sach me koi transaction nahi
+                retryable = "rate" in message.lower() or \
+                    "limit" in message.lower()
+                raise LiveHistoryError(
+                    f"BNBScan {action} failed: {message or 'unknown error'}",
+                    retryable=retryable)
+            if not isinstance(result, list):
+                raise LiveHistoryError(f"BNBScan {action} bad result",
+                                       retryable=True)
+            crossed_boundary = False
+            for row in result:
+                if not isinstance(row, dict):
+                    continue
+                if self._row_timestamp(row) >= since_epoch:
+                    rows.append(row)
+                else:
+                    crossed_boundary = True
+            if crossed_boundary or len(result) < self.page_size:
+                return rows, indexed_from
+        raise LiveHistoryError(
+            "too many transactions in the last 24 hours to settle safely")
+
+    async def _indexed_from_epoch(self, block_number: int,
+                                  deadline: float) -> int:
+        """Index ke sabse purane block ka samay — coverage ka saboot."""
+        origin = self.base_url[:-len("/api")] \
+            if self.base_url.endswith("/api") else self.base_url
+        data = await self._get(
+            f"{origin}/api/v1/blocks/{block_number}", {}, deadline)
+        stamp = ((data.get("block") or {}).get("timestamp") or "")
+        try:
+            parsed = datetime.fromisoformat(
+                str(stamp).replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise LiveHistoryError(
+                "could not verify live history coverage",
+                retryable=True) from exc
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return int(parsed.timestamp())
+
+    @staticmethod
+    def _checksum_or_none(value: Any) -> Optional[str]:
+        try:
+            return validate_address(str(value or ""))
+        except InvalidAddress:
+            return None
+
+    async def fetch_transfers(self, address: str, since_epoch: int,
+                              timeout: float = 25.0) -> list[dict]:
+        """Pichhle 24 ghante ke direct BNB + USDT/USDC transfers, live.
+
+        Har transfer: {tx_hash, token_symbol, from_addr, to_addr,
+        amount_wei, timestamp}. 0.01 se kam aur failed native
+        transaction ginna nahi. Index 24 ghante cover na kare to
+        error, taaki galat net kabhi na dikhe.
+        """
+        address = validate_address(address)
+        deadline = time.monotonic() + max(1.0, float(timeout))
+        feeds = await asyncio.gather(
+            self._fetch_feed("txlist", address, since_epoch, deadline),
+            *(self._fetch_feed("tokentx", address, since_epoch, deadline,
+                               contract_address=token["address"])
+              for token in TOKENS.values()),
+        )
+        indexed_blocks = [block for _, block in feeds if block is not None]
+        if not indexed_blocks:
+            raise LiveHistoryError(
+                "could not verify live history coverage", retryable=True)
+        indexed_from_epoch = await self._indexed_from_epoch(
+            min(indexed_blocks), deadline)
+        if indexed_from_epoch > since_epoch:
+            raise LiveHistoryError(
+                "live history source does not cover the full 24 hours yet",
+                retryable=True)
+
+        transfers: list[dict] = []
+        native_rows = feeds[0][0]
+        for row in native_rows:
+            # Failed native transaction ka paisa gaya hi nahi.
+            if str(row.get("isError") or "0") == "1" or \
+                    str(row.get("txreceipt_status") or "") == "0":
+                continue
+            from_addr = self._checksum_or_none(row.get("from"))
+            to_addr = self._checksum_or_none(row.get("to"))
+            try:
+                amount = int(row.get("value") or 0)
+            except (TypeError, ValueError):
+                continue
+            if not from_addr or not to_addr or \
+                    not meets_min_tx_amount(amount, symbol=NATIVE_SYMBOL):
+                continue
+            transfers.append({
+                "tx_hash": row.get("hash") or "",
+                "token_symbol": NATIVE_SYMBOL,
+                "from_addr": from_addr,
+                "to_addr": to_addr,
+                "amount_wei": amount,
+                "timestamp": self._row_timestamp(row),
+            })
+        for (symbol, token), (rows, _) in zip(TOKENS.items(), feeds[1:]):
+            for row in rows:
+                contract = str(row.get("contractAddress") or "").lower()
+                if contract != token["address"].lower():
+                    continue  # filter ke bawjood dusra token aa jaye to nahi
+                from_addr = self._checksum_or_none(row.get("from"))
+                to_addr = self._checksum_or_none(row.get("to"))
+                try:
+                    amount = int(row.get("value") or 0)
+                except (TypeError, ValueError):
+                    continue
+                if not from_addr or not to_addr or \
+                        not meets_min_tx_amount(amount, symbol=symbol):
+                    continue
+                transfers.append({
+                    "tx_hash": row.get("hash") or "",
+                    "token_symbol": symbol,
+                    "from_addr": from_addr,
+                    "to_addr": to_addr,
+                    "amount_wei": amount,
+                    "timestamp": self._row_timestamp(row),
+                })
+        transfers.sort(key=lambda tx: tx["timestamp"])
+        return transfers
