@@ -14,7 +14,6 @@ import logging
 from typing import Optional
 
 from bsc import (
-    BSCSCAN_TX,
     NATIVE_DECIMALS,
     NATIVE_SYMBOL,
     TOKENS,
@@ -43,36 +42,31 @@ def display_name(user: Optional[dict], address: str) -> str:
     return f"<code>{html.escape(short_address(address))}</code>"
 
 
+def party_name(user: Optional[dict]) -> str:
+    """Ek taraf ka naam: linked hai to @username, nahi to Anonymous Wallet."""
+    if user and user.get("username"):
+        return "@" + html.escape(user["username"])
+    if user:  # linked hai par public username nahi hai
+        return f"User {user['telegram_id']}"
+    return "Anonymous Wallet"
+
+
 def build_notification(tx: dict, users_by_address: dict[str, dict]) -> str:
-    """Group message text (HTML) for one observed transfer."""
+    """Group message text (HTML) for one observed transfer.
+
+    Raj ka simple format — bas ek line:
+      @abc sent 50 USDT to @def
+      @abc sent 50 USDT to Anonymous Wallet
+      Anonymous Wallet sent 50 USDT to @abc
+    BscScan link message me nahi, "View Transaction" button me jata hai.
+    """
     sender = users_by_address.get(tx["from_addr"])
     receiver = users_by_address.get(tx["to_addr"])
     decimals = NATIVE_DECIMALS if tx["kind"] == "native" else TOKENS[tx["token_symbol"]]["decimals"]
     amount = format_amount(int(tx["amount_wei"]), decimals)
     # Dust amount "<0.000001" escape bina HTML parse tod deta hai.
-    money = f"<b>{html.escape(amount)} {html.escape(tx['token_symbol'])}</b>"
-    tx_url = BSCSCAN_TX.format(tx_hash=tx["tx_hash"])
-    tx_link = f'<a href="{html.escape(tx_url, quote=True)}">View on BscScan</a>'
-
-    if sender and receiver:
-        headline = (
-            f"🔁 {display_name(sender, tx['from_addr'])} sent {money} "
-            f"to {display_name(receiver, tx['to_addr'])}"
-        )
-    elif receiver:
-        headline = f"📥 {display_name(receiver, tx['to_addr'])} received {money}"
-    elif sender:
-        headline = f"📤 {display_name(sender, tx['from_addr'])} sent {money}"
-    else:  # pragma: no cover - tracker only records linked addresses
-        headline = f"💸 {money} transferred"
-
-    lines = [
-        headline,
-        f"From: <code>{html.escape(short_address(tx['from_addr']))}</code> → "
-        f"To: <code>{html.escape(short_address(tx['to_addr']))}</code>",
-        tx_link,
-    ]
-    return "\n".join(lines)
+    money = f"{html.escape(amount)} {html.escape(tx['token_symbol'])}"
+    return f"{party_name(sender)} sent {money} to {party_name(receiver)}"
 
 
 def native_transfers(block: dict, linked: set[str]) -> list[dict]:
@@ -176,10 +170,11 @@ class Tracker:
         self.confirmations = confirmations
         self.default_group_id = default_group_id
 
-    async def poll_once(self) -> list[tuple[list[int], str]]:
+    async def poll_once(self) -> list[tuple[list[int], str, str]]:
         """Process new blocks once.
 
-        Returns [(group_ids, message_html), ...] for the bot to send.
+        Returns [(group_ids, message_html, tx_hash), ...] for the bot to
+        send (tx_hash "View Transaction" button ke liye hai).
         Only brand-new transfers are returned (dedup lives in the DB), so a
         restart never re-announces an old transaction.
         """
@@ -274,7 +269,7 @@ class Tracker:
                     found.append(parsed)
                 chunk_start = chunk_end + 1
 
-        notifications: list[tuple[list[int], str]] = []
+        notifications: list[tuple[list[int], str, str]] = []
         for tx in sorted(found, key=lambda t: (t["block_number"], t["log_index"])):
             if not self.store.insert_observed(tx):
                 continue  # already announced before a restart
@@ -287,21 +282,26 @@ class Tracker:
                 group_ids.add(self.default_group_id)
             if group_ids:
                 notifications.append(
-                    (sorted(group_ids), build_notification(tx, users_by_address)))
+                    (sorted(group_ids),
+                     build_notification(tx, users_by_address),
+                     tx["tx_hash"]))
 
         self.store.set_state(LAST_BLOCK_KEY, str(end))
         return notifications
 
     async def run_forever(self, send, poll_seconds: float = 4.0) -> None:
-        """Background loop. `send(group_id, html_text)` is an async callable."""
+        """Background loop.
+
+        `send(group_id, html_text, tx_hash)` is an async callable.
+        """
         import asyncio
 
         while True:
             try:
-                for group_ids, text in await self.poll_once():
+                for group_ids, text, tx_hash in await self.poll_once():
                     for group_id in group_ids:
                         try:
-                            await send(group_id, text)
+                            await send(group_id, text, tx_hash)
                         except Exception:
                             log.exception("notification bhejne me error (group %s)", group_id)
             except RpcError as exc:
