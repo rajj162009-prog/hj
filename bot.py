@@ -10,6 +10,9 @@ Commands:
   /track 0x...       kisi bhi wallet ka balance (link/save nahi hota)
   /calculate         Lifetime / Today — kisne kisko kitna bheja, sirf TOTAL
   /history           Today / Lifetime — har transaction 1-1 detailed list
+  /today             pichhle 24 ghante ka live on-chain net hisaab:
+                     kis dost se kitna lena hai / kisko kitna dena hai
+                     (reply/@username se us bande ka hisaab)
   /profile           apna profile card photo (pfp, balance, highest tx)
                      (reply/@username se us bande ka card)
 
@@ -47,15 +50,19 @@ from telegram.ext import (
 )
 
 from bsc import (
+    BNBSCAN_API_URL,
     BSCSCAN_ADDRESS,
     BSCSCAN_TX,
     DEFAULT_RPC_URLS,
     NATIVE_DECIMALS,
     TOKENS,
+    BnbScanHistoryClient,
     BscRpc,
     InvalidAddress,
+    LiveHistoryError,
     RpcError,
     format_amount,
+    meets_min_tx_amount,
     short_address,
     validate_address,
 )
@@ -95,6 +102,10 @@ log.info("Data backend: %s", "Postgres (DATABASE_URL)" if DATABASE_URL
 # har-4-sec polling /balance ko slow na kare.
 rpc = BscRpc(RPC_URLS)
 tracker = Tracker(BscRpc(RPC_URLS), store, default_group_id=GROUP_ID)
+# /today bot ke DB se nahi padhta: command ke samay seedha blockchain
+# index (BNBScan, keyless) se pichhle 24 ghante detect hote hain.
+live_history = BnbScanHistoryClient(
+    os.environ.get("BNBSCAN_API_URL", "").strip() or BNBSCAN_API_URL)
 
 TX_PAGE_SIZE = 5
 _cooldowns: dict[int, float] = {}
@@ -264,7 +275,8 @@ def _row_or_error(telegram_id: int, name: Optional[str] = None,
                   f"<code>/link 0x...</code></blockquote>")
 
 
-def resolve_balance_target(update: Update, context: ContextTypes.DEFAULT_TYPE):
+def resolve_balance_target(update: Update, context: ContextTypes.DEFAULT_TYPE,
+                           command: str = "balance"):
     """Return (user_row | None, error_text | None).
 
     Priority: reply-to user > @mention / text_mention > 0x address arg
@@ -284,10 +296,11 @@ def resolve_balance_target(update: Update, context: ContextTypes.DEFAULT_TYPE):
         target = getattr(reply_msg, "from_user", None)
         if target is None:
             return None, ("<b>I can't see who you replied to.</b>\n"
-                          "<blockquote>Use <code>/balance @username</code> "
+                          f"<blockquote>Use <code>/{command} @username</code> "
                           "instead.</blockquote>")
         if target.is_bot:
-            return None, "<b>Bots don't have a balance 😄</b>\n<blockquote>Reply to a member's message instead.</blockquote>"
+            thing = "a balance" if command == "balance" else "a settlement"
+            return None, f"<b>Bots don't have {thing} 😄</b>\n<blockquote>Reply to a member's message instead.</blockquote>"
         name = f"@{target.username}" if target.username else target.first_name
         return _row_or_error(target.id, name, target.first_name,
                              target.username)
@@ -306,7 +319,8 @@ def resolve_balance_target(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if entity.type == "text_mention" and getattr(entity, "user", None):
             target = entity.user
             if target.is_bot:
-                return None, "<b>Bots don't have a balance 😄</b>"
+                thing = "a balance" if command == "balance" else "a settlement"
+                return None, f"<b>Bots don't have {thing} 😄</b>"
             name = (f"@{target.username}" if target.username
                     else target.first_name)
             return _row_or_error(target.id, name, target.first_name,
@@ -346,9 +360,9 @@ def resolve_balance_target(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "telegram_id": sender.id, "username": None, "address": address}
             return row, None
         return None, ("<b>I didn't understand that.</b>\n"
-                      "<blockquote>Use <code>/balance</code>, reply to a "
-                      "member with <code>/balance</code>, or "
-                      "<code>/balance @username</code>.</blockquote>")
+                      f"<blockquote>Use <code>/{command}</code>, reply to a "
+                      f"member with <code>/{command}</code>, or "
+                      f"<code>/{command} @username</code>.</blockquote>")
 
     # 4) Kuch nahi diya: sender ka apna balance.
     row = store.get_by_id(sender.id)
@@ -376,6 +390,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 "• <code>/track 0x...</code> — <b>check any wallet's balance</b>\n"
                 "• <code>/calculate</code> — <b>who sent how much to whom, totals only (Lifetime / Today)</b>\n"
                 "• <code>/history</code> — <b>every transaction, one by one (Today / Lifetime)</b>\n"
+                "• <code>/today</code> — <b>last 24 hours live on-chain: who owes you, who you owe</b>\n"
                 "• <code>/profile</code> — <b>your profile card photo (pfp, balance, highest transaction)</b>\n"
                 "• <code>/unlink</code> — <b>remove your address</b>"
                 "</blockquote>\n"
@@ -693,6 +708,152 @@ async def cmd_calculate(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
 async def cmd_history(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await reply(update, HISTORY_MENU_TEXT, keyboard=history_menu_keyboard())
+
+
+# ------------------------------------------------------------------- today
+# /today = pichhle 24 ghante (rolling) ka NET hisaab, seedha
+# blockchain se live detect karke — bot ke saved DB data se nahi.
+# Sirf dusre LINKED wallets ke saath hue direct BNB/USDT/USDC
+# transfers ginte hain; anonymous wallet is hisaab me nahi aata.
+# Net ka matlab (Raj ka example): dost se 50 liye, 150 diye ->
+# 100 zyada diye -> "@def owes you 100 USDT".
+
+TODAY_WINDOW_SECONDS = 24 * 3600
+
+
+def today_text(user_row: dict, transfers: list[dict],
+               since_epoch: int) -> str:
+    """Live transfers se har dost ka net lena/dena, token alag-alag."""
+    target = user_row["address"]
+    users_by_address = {u["address"]: u for u in store.all_users()}
+    # (dost ka address, token) -> received/sent raw amount
+    ledger: dict[tuple[str, str], dict] = {}
+    for tx in transfers:
+        if int(tx.get("timestamp") or 0) < since_epoch:
+            continue
+        symbol = tx.get("token_symbol")
+        amount = int(tx.get("amount_wei") or 0)
+        if symbol not in _TOKEN_ORDER or \
+                not meets_min_tx_amount(amount, symbol=symbol):
+            continue
+        from_addr, to_addr = tx.get("from_addr"), tx.get("to_addr")
+        if from_addr == target and to_addr in users_by_address \
+                and to_addr != target:
+            entry = ledger.setdefault(
+                (to_addr, symbol),
+                {"received": 0, "sent": 0})
+            entry["sent"] += amount
+        elif to_addr == target and from_addr in users_by_address \
+                and from_addr != target:
+            entry = ledger.setdefault(
+                (from_addr, symbol),
+                {"received": 0, "sent": 0})
+            entry["received"] += amount
+        # Anonymous wallet / khud ko bheja paisa is hisaab me nahi.
+
+    title = f"🕐 <b>Last 24 Hours — {party_name(user_row)}</b>"
+    note = ("<i>Live on-chain via BNBScan · direct BNB and "
+            "USDT/USDC transfers with linked wallets only.</i>")
+    if not ledger:
+        return "\n".join([
+            title, _SEPARATOR,
+            "<blockquote><i>No transactions with linked wallets in "
+            "the last 24 hours.</i></blockquote>",
+            note])
+
+    # Dost ke hisaab se samooh; dost ke andar token ka kram USDT pehle.
+    by_friend: dict[str, list[tuple[str, dict]]] = {}
+    for (friend, symbol), entry in ledger.items():
+        by_friend.setdefault(friend, []).append((symbol, entry))
+
+    def friend_sort_key(item):
+        friend, token_entries = item
+        biggest_net = max(abs(e["sent"] - e["received"])
+                          for _, e in token_entries)
+        return (-biggest_net,
+                party_name(users_by_address.get(friend)).lower())
+
+    blocks = []
+    overall: dict[str, int] = {}
+    for friend, token_entries in sorted(by_friend.items(),
+                                        key=friend_sort_key):
+        friend_name = party_name(users_by_address.get(friend))
+        block_lines = []
+        for symbol, entry in sorted(
+                token_entries,
+                key=lambda item: _TOKEN_ORDER.get(item[0], 9)):
+            net = entry["sent"] - entry["received"]
+            overall[symbol] = overall.get(symbol, 0) + net
+            if net > 0:
+                headline = f"{friend_name} owes you {_money(net, symbol)}"
+            elif net < 0:
+                headline = f"You owe {friend_name} {_money(-net, symbol)}"
+            else:
+                headline = f"Settled with {friend_name} ({symbol})"
+            block_lines.append(f"<b>{headline}</b>")
+            block_lines.append(
+                f"<i>Received {_money(entry['received'], symbol)} · "
+                f"Sent {_money(entry['sent'], symbol)}</i>")
+        blocks.append("<blockquote>" + "\n".join(block_lines)
+                      + "</blockquote>")
+
+    lines = [title, _SEPARATOR, *blocks, _SEPARATOR]
+    for symbol in sorted(overall, key=lambda s: _TOKEN_ORDER.get(s, 9)):
+        net = overall[symbol]
+        if net > 0:
+            lines.append(
+                f"🧾 <b>Overall: You will receive {_money(net, symbol)}</b>")
+        elif net < 0:
+            lines.append(
+                f"🧾 <b>Overall: You owe {_money(-net, symbol)}</b>")
+        else:
+            lines.append(
+                f"🧾 <b>Overall: All settled ({html.escape(symbol)})</b>")
+    lines.append(note)
+    return "\n".join(lines)
+
+
+async def cmd_today(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Pichhle 24 ghante ka net hisaab, command ke samay blockchain
+    se live detect karke. Bot ka saved data isme bilkul nahi padhta;
+    DB se sirf ye pata chalta hai kaun-kaun linked dost hai."""
+    user = update.effective_user
+    store.touch_username(user.id, user.username)
+    if on_cooldown(user.id):
+        await reply(update, "⏳ <b>Please wait a few seconds and try again</b> — "
+                            "<i>checking the blockchain takes a moment.</i>")
+        return
+    row, error = resolve_balance_target(update, context, command="today")
+    if error:
+        await reply(update, error)
+        return
+    if not store.get_by_address(row["address"]):
+        await reply(update, "<b>That wallet isn't linked to a member.</b>\n"
+                            "<blockquote>Use <code>/today</code>, reply "
+                            "to a member with <code>/today</code>, or "
+                            "<code>/today @username</code>.</blockquote>")
+        return
+    placeholder = await reply(update, "⏳ <b>Checking the blockchain…</b>")
+    since_epoch = int(time.time()) - TODAY_WINDOW_SECONDS
+    try:
+        transfers = await live_history.fetch_transfers(
+            row["address"], since_epoch, timeout=25.0)
+    except LiveHistoryError:
+        log.warning("live history lookup fail", exc_info=True)
+        await edit_or_reply(
+            update, placeholder,
+            "⚠️ <b>Couldn't check the blockchain right now.</b>\n"
+            "<i>The live history source is busy or unreachable — "
+            "please try again in a minute.</i>")
+        return
+    except Exception:
+        log.exception("today hisaab me unexpected error")
+        await edit_or_reply(update, placeholder,
+                            "⚠️ <b>Something went wrong.</b>\n"
+                            "<i>Please try again in a little while.</i>")
+        return
+    await edit_or_reply(update, placeholder,
+                        today_text(row, transfers, since_epoch))
 
 
 # ------------------------------------------------------------------ profile
@@ -1149,6 +1310,7 @@ def build_application(token: Optional[str] = None) -> Application:
     app.add_handler(CommandHandler("track", cmd_track))
     app.add_handler(CommandHandler("calculate", cmd_calculate))
     app.add_handler(CommandHandler("history", cmd_history))
+    app.add_handler(CommandHandler("today", cmd_today))
     app.add_handler(CommandHandler("profile", cmd_profile))
     app.add_handler(CallbackQueryHandler(on_tx_button, pattern=r"^tx:"))
     app.add_handler(CallbackQueryHandler(on_calculate_button, pattern=r"^(calc|hist):"))
