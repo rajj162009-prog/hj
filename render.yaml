@@ -1,0 +1,19 @@
+# Render Blueprint — Telegram Balance Bot ko Web Service ke roop me chalao.
+# Render dashboard: New + -> Blueprint -> ye repo chuno, ya manually
+# New + -> Web Service karke neeche wali settings bhar do (README dekho).
+# BOT_TOKEN yahan mat likho — dashboard me bharna hai (sync: false).
+services:
+  - type: web
+    name: telegram-balance-bot
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python bot.py
+    healthCheckPath: /health
+    envVars:
+      - key: BOT_TOKEN
+        sync: false
+      # Optional: notification wala group fix karna ho to GROUP_ID bhi
+      # dashboard se jod sakte ho (jaise -1001234567890).
+      # - key: GROUP_ID
+      #   sync: false
