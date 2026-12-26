@@ -36,10 +36,12 @@ LOG_CHUNK_BLOCKS = 20         # eth_getLogs range per call (public RPC friendly)
 
 
 def display_name(user: Optional[dict], address: str) -> str:
+    """Naam hamesha bold; address code me (tap karke copy ho jaye).
+    Caller iske upar alag <b> na lagaye — nested bold/code se bacho."""
     if user and user.get("username"):
-        return "@" + html.escape(user["username"])
+        return "<b>@" + html.escape(user["username"]) + "</b>"
     if user:
-        return f"User {user['telegram_id']}"
+        return f"<b>User {user['telegram_id']}</b>"
     return f"<code>{html.escape(short_address(address))}</code>"
 
 
@@ -67,7 +69,8 @@ def build_notification(tx: dict, users_by_address: dict[str, dict]) -> str:
     amount = format_amount(int(tx["amount_wei"]), decimals)
     # Dust amount "<0.000001" escape bina HTML parse tod deta hai.
     money = f"{html.escape(amount)} {html.escape(tx['token_symbol'])}"
-    return f"{party_name(sender)} sent {money} to {party_name(receiver)}"
+    # Raj (27 Dec): poori ek line bold, group me turant dikhe.
+    return f"<b>{party_name(sender)} sent {money} to {party_name(receiver)}</b>"
 
 
 def native_transfers(block: dict, linked: set[str]) -> list[dict]:
