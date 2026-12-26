@@ -13,6 +13,11 @@ services:
     envVars:
       - key: BOT_TOKEN
         sync: false
+      # Data safe rakhne ke liye Supabase Postgres ki connection string
+      # dashboard me bharo (README dekho). Ye set ho to redeploy par
+      # /link aur history kabhi nahi udegi.
+      - key: DATABASE_URL
+        sync: false
       # Optional: notification wala group fix karna ho to GROUP_ID bhi
       # dashboard se jod sakte ho (jaise -1001234567890).
       # - key: GROUP_ID
