@@ -67,7 +67,7 @@ def build_notification(tx: dict, users_by_address: dict[str, dict]) -> str:
     receiver = users_by_address.get(tx["to_addr"])
     decimals = NATIVE_DECIMALS if tx["kind"] == "native" else TOKENS[tx["token_symbol"]]["decimals"]
     amount = format_amount(int(tx["amount_wei"]), decimals)
-    # Dust amount "<0.000001" escape bina HTML parse tod deta hai.
+    # Dust amount "<0.01" escape bina HTML parse tod deta hai.
     money = f"{html.escape(amount)} {html.escape(tx['token_symbol'])}"
     # Raj (27 Dec): poori ek line bold, group me turant dikhe.
     return f"<b>{party_name(sender)} sent {money} to {party_name(receiver)}</b>"
@@ -76,16 +76,22 @@ def build_notification(tx: dict, users_by_address: dict[str, dict]) -> str:
 def native_transfers(block: dict, linked: set[str]) -> list[dict]:
     out = []
     number = parse_hex_int(block["number"])
+    # Speed: pehle lowercase se milao, checksum (pure-Python keccak,
+    # ~0.7 ms har address) sirf linked match par karo. Pehle har
+    # block ki har transaction par 2 checksum hote the — 450 tx ke
+    # block par ~550 ms CPU, event loop atka rehta tha.
+    linked_lower = {a.lower() for a in linked}
     for tx in block.get("transactions") or []:
         if not tx.get("to"):  # contract creation
             continue
         value = parse_hex_int(tx.get("value", "0x0"))
         if value <= 0:
             continue
+        if (tx["from"].lower() not in linked_lower
+                and tx["to"].lower() not in linked_lower):
+            continue
         from_addr = to_checksum_address(tx["from"])
         to_addr = to_checksum_address(tx["to"])
-        if from_addr not in linked and to_addr not in linked:
-            continue
         out.append({
             "tx_hash": tx["hash"],
             "log_index": -1,
@@ -114,6 +120,7 @@ def token_transfers_from_block(block: dict, linked: set[str]) -> list[dict]:
     """
     out = []
     number = parse_hex_int(block["number"])
+    linked_lower = {a.lower() for a in linked}
     for tx in block.get("transactions") or []:
         symbol = _TOKEN_BY_ADDRESS.get((tx.get("to") or "").lower())
         if not symbol:
@@ -121,19 +128,23 @@ def token_transfers_from_block(block: dict, linked: set[str]) -> list[dict]:
         data = (tx.get("input") or "0x").lower()
         try:
             if data.startswith(TRANSFER_SELECTOR) and len(data) >= 138:
-                from_addr = to_checksum_address(tx["from"])
-                to_addr = to_checksum_address("0x" + data[34:74])
+                from_lower = tx["from"].lower()
+                to_lower = "0x" + data[34:74]
                 amount = int(data[74:138], 16)
             elif data.startswith(TRANSFER_FROM_SELECTOR) and len(data) >= 202:
-                from_addr = to_checksum_address("0x" + data[34:74])
-                to_addr = to_checksum_address("0x" + data[98:138])
+                from_lower = "0x" + data[34:74]
+                to_lower = "0x" + data[98:138]
                 amount = int(data[138:202], 16)
             else:
                 continue
         except (ValueError, KeyError):
             continue
-        if amount <= 0 or (from_addr not in linked and to_addr not in linked):
+        # Checksum sirf linked match par (upar native wala kaaran).
+        if amount <= 0 or (from_lower not in linked_lower
+                           and to_lower not in linked_lower):
             continue
+        from_addr = to_checksum_address(from_lower)
+        to_addr = to_checksum_address(to_lower)
         out.append({
             "tx_hash": tx["hash"], "log_index": -2, "kind": "token",
             "token_symbol": symbol, "from_addr": from_addr,
@@ -147,10 +158,12 @@ def parse_transfer_log(log_entry: dict, token_symbol: str, linked: set[str]) -> 
     topics = log_entry.get("topics") or []
     if len(topics) < 3:
         return None
+    linked_lower = {a.lower() for a in linked}
+    if ("0x" + topics[1][-40:].lower() not in linked_lower
+            and "0x" + topics[2][-40:].lower() not in linked_lower):
+        return None
     from_addr = topic_to_address(topics[1])
     to_addr = topic_to_address(topics[2])
-    if from_addr not in linked and to_addr not in linked:
-        return None
     amount = parse_hex_int(log_entry.get("data", "0x0"))
     if amount <= 0:
         return None
@@ -167,7 +180,9 @@ def parse_transfer_log(log_entry: dict, token_symbol: str, linked: set[str]) -> 
 
 
 class Tracker:
-    def __init__(self, rpc: BscRpc, store: Store, confirmations: int = 2,
+    # confirmations=1: bot 4-6 dosto ke liye hai, notification turant
+    # chahiye. BSC par 1 block ke baad reorg na ke barabar hota hai.
+    def __init__(self, rpc: BscRpc, store: Store, confirmations: int = 1,
                  default_group_id: Optional[int] = None) -> None:
         self.rpc = rpc
         self.store = store
@@ -186,16 +201,17 @@ class Tracker:
         if not users:
             # Still advance the cursor so we do not replay ancient history
             # when the first user links later.
-            latest = await self.rpc.block_number()
-            self.store.set_state(LAST_BLOCK_KEY, str(latest))
+            latest = await self.rpc.block_number(
+                timeout=4.0, max_endpoints=3)
+            self.store.set_state(LAST_BLOCK_KEY, str(latest), commit=False)
             return []
 
-        latest = await self.rpc.block_number()
+        latest = await self.rpc.block_number(timeout=4.0, max_endpoints=3)
         target = latest - self.confirmations
         saved = self.store.get_state(LAST_BLOCK_KEY)
         if saved is None:
             # First run: start from now, do not announce history.
-            self.store.set_state(LAST_BLOCK_KEY, str(target))
+            self.store.set_state(LAST_BLOCK_KEY, str(target), commit=False)
             return []
         start = int(saved) + 1
         if start > target:
@@ -213,7 +229,10 @@ class Tracker:
 
         async def fetch_block(number):
             async with semaphore:
-                return await self.rpc.get_block(number)
+                # Timeout bandha: atka endpoint poora poll na roke
+                # (pehle 8 sec x 5 endpoint = 40 sec tak atak sakta tha).
+                return await self.rpc.get_block(
+                    number, timeout=4.0, max_endpoints=3)
 
         blocks = await asyncio.gather(
             *(fetch_block(n) for n in range(start, end + 1)))
@@ -224,54 +243,72 @@ class Tracker:
                 native.extend(token_transfers_from_block(block, linked))
         # Failed (reverted) transaction me value transfer nahi hota —
         # receipt status check karke hi announce karo, warna jhoothi
-        # notification jayegi.
-        for tx in native:
-            receipt = await self.rpc.get_receipt(tx["tx_hash"])
-            if receipt is not None and parse_hex_int(receipt.get("status", "0x1")) == 1:
-                found.append(tx)
+        # notification jayegi. Receipts parallel, ek ke baad ek nahi.
+        if native:
+            receipts = await asyncio.gather(*(
+                self.rpc.get_receipt(tx["tx_hash"], timeout=4.0,
+                                     max_endpoints=3)
+                for tx in native))
+            for tx, receipt in zip(native, receipts):
+                if receipt is not None and parse_hex_int(
+                        receipt.get("status", "0x1")) == 1:
+                    found.append(tx)
 
         # BEP20 tokens: Transfer logs, linked addresses par filtered,
         # chhote ranges me; limit error aaye to range aadha karke retry.
         async def logs_range(token_addr, lo, hi):
             try:
                 return await self.rpc.get_transfer_logs(
-                    token_addr, lo, hi, addresses=sorted(linked))
+                    token_addr, lo, hi, addresses=sorted(linked),
+                    timeout=4.0, max_endpoints=3)
             except RpcError:
                 if lo >= hi:
                     raise
                 mid = (lo + hi) // 2
-                return (await logs_range(token_addr, lo, mid)
-                        + await logs_range(token_addr, mid + 1, hi))
+                left, right = await asyncio.gather(
+                    logs_range(token_addr, lo, mid),
+                    logs_range(token_addr, mid + 1, hi))
+                return left + right
 
         # Logs best-effort hain: public RPC limit de to poll fail nahi
         # hoga, block-input se pakde gaye transfers phir bhi announce
         # honge. Dono jagah se aaya ek hi transfer ek baar hi jayega.
+        # Dono token aur saare chunk parallel (4-6 logo ka bot hai,
+        # public RPC par bojh na ke barabar) — pehle ek ke baad ek
+        # chalte the, har poll me 2+ round-trip jud jate the.
         seen = {(t["tx_hash"], t["token_symbol"], t["from_addr"],
                  t["to_addr"], t["amount_wei"]) for t in found}
+        log_jobs = []
         for symbol, token in TOKENS.items():
             chunk_start = start
             while chunk_start <= end:
                 chunk_end = min(end, chunk_start + LOG_CHUNK_BLOCKS - 1)
-                try:
-                    entries = await logs_range(
-                        token["address"], chunk_start, chunk_end)
-                except RpcError as exc:
-                    log.warning("getLogs fail (%s %s-%s), block-input "
-                                "transfers par bharosa: %s",
-                                symbol, chunk_start, chunk_end, exc)
-                    entries = []
-                for entry in entries:
-                    parsed = parse_transfer_log(entry, symbol, linked)
-                    if not parsed:
-                        continue
-                    key = (parsed["tx_hash"], parsed["token_symbol"],
-                           parsed["from_addr"], parsed["to_addr"],
-                           parsed["amount_wei"])
-                    if key in seen:
-                        continue
-                    seen.add(key)
-                    found.append(parsed)
+                log_jobs.append((symbol, token["address"],
+                                 chunk_start, chunk_end))
                 chunk_start = chunk_end + 1
+
+        async def run_log_job(symbol, token_addr, lo, hi):
+            try:
+                return symbol, await logs_range(token_addr, lo, hi)
+            except RpcError as exc:
+                log.warning("getLogs fail (%s %s-%s), block-input "
+                            "transfers par bharosa: %s",
+                            symbol, lo, hi, exc)
+                return symbol, []
+
+        for symbol, entries in await asyncio.gather(
+                *(run_log_job(*job) for job in log_jobs)):
+            for entry in entries:
+                parsed = parse_transfer_log(entry, symbol, linked)
+                if not parsed:
+                    continue
+                key = (parsed["tx_hash"], parsed["token_symbol"],
+                       parsed["from_addr"], parsed["to_addr"],
+                       parsed["amount_wei"])
+                if key in seen:
+                    continue
+                seen.add(key)
+                found.append(parsed)
 
         notifications: list[tuple[list[int], str, str]] = []
         for tx in sorted(found, key=lambda t: (t["block_number"], t["log_index"])):
@@ -296,28 +333,43 @@ class Tracker:
                      build_notification(tx, users_by_address),
                      tx["tx_hash"]))
 
-        self.store.set_state(LAST_BLOCK_KEY, str(end))
+        # Cursor commit ke bina: crash ho to block dobara process
+        # hoga, lekin dedupe DB me hai isliye notification dobara
+        # nahi jayegi. Har poll par Postgres commit ka round-trip bacha.
+        self.store.set_state(LAST_BLOCK_KEY, str(end), commit=False)
         return notifications
 
-    async def run_forever(self, send, poll_seconds: float = 4.0) -> None:
+    async def run_forever(self, send, poll_seconds: float = 1.5) -> None:
         """Background loop.
 
         `send(group_id, html_text, tx_hash)` is an async callable.
+        Poll ka samay ghata kar sota hai — poll 1 sec chala to agla
+        0.5 sec me, taaki notification turant aaye. Saari
+        notifications parallel bheji jati hain.
         """
         import asyncio
+        import time
 
         while True:
+            started = time.monotonic()
             try:
-                for group_ids, text, tx_hash in await self.poll_once():
-                    for group_id in group_ids:
-                        try:
-                            await send(group_id, text, tx_hash)
-                        except Exception:
-                            log.exception("notification bhejne me error (group %s)", group_id)
+                notifications = await self.poll_once()
+                sends = [send(group_id, text, tx_hash)
+                         for group_ids, text, tx_hash in notifications
+                         for group_id in group_ids]
+                if sends:
+                    results = await asyncio.gather(
+                        *sends, return_exceptions=True)
+                    for result in results:
+                        if isinstance(result, Exception):
+                            log.exception(
+                                "notification bhejne me error",
+                                exc_info=result)
             except RpcError as exc:
                 log.warning("RPC error, agle poll me phir try hoga: %s", exc)
             except asyncio.CancelledError:
                 raise
             except Exception:
                 log.exception("tracker poll me unexpected error")
-            await asyncio.sleep(poll_seconds)
+            elapsed = time.monotonic() - started
+            await asyncio.sleep(max(0.3, poll_seconds - elapsed))
