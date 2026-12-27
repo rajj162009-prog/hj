@@ -90,9 +90,11 @@ load_dotenv()
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 try:
     GROUP_ID = int(os.environ["GROUP_ID"]) if os.environ.get("GROUP_ID", "").strip() else None
-    # 1.5 sec: bot 4-6 dosto ke liye hai, notification turant aana
-    # chahiye; public RPC par itna bojh na ke barabar hai.
-    POLL_SECONDS = float(os.environ.get("POLL_SECONDS", "1.5"))
+    # 3 sec: notification kuch second me aa jati hai. 1.5 sec wale
+    # poll + har poll logs ne 27 Dec ko public RPC par rate-limit
+    # mar diya tha aur notification band ho gayi thi — tez se zyada
+    # zaroori hai ki chalta rahe.
+    POLL_SECONDS = float(os.environ.get("POLL_SECONDS", "3"))
 except ValueError:
     raise SystemExit("GROUP_ID number aur POLL_SECONDS seconds me hona chahiye (.env check karo).")
 DB_PATH = os.environ.get("DB_PATH", "bot.db")
@@ -110,11 +112,16 @@ log.info("Data backend: %s", "Postgres (DATABASE_URL)" if DATABASE_URL
 # Balance aur tracker ke alag RPC client/connection pool: tracker ka
 # har-4-sec polling /balance ko slow na kare.
 rpc = BscRpc(RPC_URLS)
-tracker = Tracker(BscRpc(RPC_URLS), store, default_group_id=GROUP_ID)
 # /today bot ke DB se nahi padhta: command ke samay seedha blockchain
 # index (BNBScan, keyless) se pichhle 24 ghante detect hote hain.
 live_history = BnbScanHistoryClient(
     os.environ.get("BNBSCAN_API_URL", "").strip() or BNBSCAN_API_URL)
+# Tracker ko wahi history client milta hai: bada antar pad jaye
+# (tracker fail, Render soya) to miss hui transaction BNBScan se
+# backfill hokar aa jati hai. Balance aur tracker ke RPC client
+# alag hain, ek mare to dusra chalta rehta hai.
+tracker = Tracker(BscRpc(RPC_URLS), store, default_group_id=GROUP_ID,
+                  history=live_history)
 
 TX_PAGE_SIZE = 5
 _cooldowns: dict[int, float] = {}
