@@ -23,6 +23,11 @@ Commands:
   /profile           apna profile card photo (pfp, balance, highest tx)
                      (reply/@username se us bande ka card)
 
+Calculator: group/private me seedha equation likho (jaise 3+5 ya
+1500*2.5), bina kisi command ke bot jawab de deta hai. Sirf saaf
+equation par jawab aata hai — aam baatcheet, address ya date par
+bot chup rehta hai.
+
 Token sirf environment variable BOT_TOKEN se aata hai — code me kabhi nahi.
 
 Render Web Service ke liye ek chhota HTTP health server bhi chalta hai
@@ -31,16 +36,19 @@ ho jaye. Polling aur tracker loop usse alag thread me bina ruke chalte hain.
 """
 from __future__ import annotations
 
+import ast
 import asyncio
 import html
 import io
 import json
 import logging
+import math
 import os
 import re
 import threading
 import time
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP, localcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Optional
 from urllib.parse import urlparse
@@ -54,6 +62,8 @@ from telegram.ext import (
     CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
+    MessageHandler,
+    filters,
 )
 
 from bsc import (
@@ -279,6 +289,410 @@ async def _placeholder_while(update: Update, text: str, coro):
         return placeholder, exc
 
 
+# ------------------------------------------------------------------ calculator
+# Raj (27 Dec): group me koi seedha equation likhe (3+5, 1500*2.5)
+# to bina command ke bot jawab de. Sabse zaroori: galat jagah jawab
+# bilkul na de — aam baatcheet, wallet address, sirf number ya date
+# par bot chup rehta hai. eval() kabhi nahi: pehle sakht token
+# jaanch, phir ast parse karke sirf number aur + - * / % ** bracket
+# wale hisse hi chalte hain, baaki sab reject.
+
+_CALC_MAX_LEN = 100
+_CALC_MAX_NODES = 80
+_CALC_MAX_NUMBER = Decimal("1e18")
+_CALC_MAX_RESULT = Decimal("1e30")
+_CALC_NUM_PATTERN = (
+    r"(?:\d{1,3}(?:,\d{2,3})+|\d+)(?:\.\d*)?|\.\d+")
+_CALC_TOKEN_RE = re.compile(
+    r"\s*(?:"
+    r"(?P<number>" + _CALC_NUM_PATTERN + r")"
+    r"|(?P<op>\*\*|[+\-*/%()^×÷])"
+    r"|(?P<word>of|ka|percent)\b"
+    r"|(?P<x>[xX])"
+    r"|(?P<currency>[₹$])"
+    r")", re.IGNORECASE)
+_CALC_PCT_OF_RE = re.compile(
+    r"^(?P<pct>" + _CALC_NUM_PATTERN + r")\s*(?:%|percent)\s+of\s+"
+    r"(?P<currency>[₹$])?\s*(?P<base>" + _CALC_NUM_PATTERN + r")$",
+    re.IGNORECASE)
+_CALC_KA_PCT_RE = re.compile(
+    r"^(?P<currency>[₹$])?\s*(?P<base>" + _CALC_NUM_PATTERN + r")"
+    r"\s+ka\s+(?P<pct>" + _CALC_NUM_PATTERN + r")\s*(?:%|percent)$",
+    re.IGNORECASE)
+_CALC_DATE_RE = re.compile(
+    r"^(?:(\d{1,2})/(\d{1,2})(?:/(\d{2,4}))?"
+    r"|(\d{4})/(\d{1,2})/(\d{1,2})"
+    r"|(\d{1,2})-(\d{1,2})-(\d{2,4}))$")
+
+
+class _CalcReject(Exception):
+    """Equation nahi hai / hadd se bahar hai — bot chup rahega."""
+
+
+class _CalcZeroDivision(Exception):
+    """Saaf equation hai lekin shunya se bhaag hai."""
+
+
+class _Percent:
+    """Percent wala hissa: 100 + 5% matlab 100 ka 5% judta hai,
+    isliye percent ko aam number se alag rakha hai."""
+
+    __slots__ = ("value",)
+
+    def __init__(self, value: Decimal):
+        self.value = value
+
+
+def _calc_number_value(raw: str) -> Decimal:
+    digits = re.sub(r"\D", "", raw)
+    if len(digits) > 18:
+        raise _CalcReject("number too big")
+    try:
+        value = Decimal(raw.replace(",", ""))
+    except InvalidOperation:
+        raise _CalcReject("bad number")
+    if not value.is_finite() or abs(value) > _CALC_MAX_NUMBER:
+        raise _CalcReject("number too big")
+    return value
+
+
+def _calc_number_display(raw: str) -> str:
+    raw = raw.replace(",", "")
+    if "." in raw:
+        whole, frac = raw.split(".", 1)
+        frac = frac.rstrip("0")
+    else:
+        whole, frac = raw, ""
+    whole = whole.lstrip("0") or "0"
+    text = f"{int(whole):,}"
+    return text + ("." + frac if frac else "")
+
+
+def _format_calc_result(value: Decimal, currency: str = "") -> str:
+    if value == 0:
+        return currency + "0"
+    if abs(value) < Decimal("0.01"):
+        if abs(value) >= Decimal("0.000001"):
+            text = format(
+                value.quantize(Decimal("0.000001"),
+                               rounding=ROUND_HALF_UP), "f")
+            text = text.rstrip("0").rstrip(".")
+        else:
+            text = f"{float(value):.2e}"
+    else:
+        # Decimal zyada lambi kabhi nahi: 2 decimal tak gol karke,
+        # peeche ke faltu zero hata ke, comma ke saath.
+        quantized = value.quantize(Decimal("0.01"),
+                                   rounding=ROUND_HALF_UP)
+        text = f"{quantized:,.2f}".rstrip("0").rstrip(".")
+    if currency and text.startswith("-"):
+        return "-" + currency + text[1:]
+    return currency + text
+
+
+def _calc_check(value: Decimal) -> Decimal:
+    if not value.is_finite() or abs(value) > _CALC_MAX_RESULT:
+        raise _CalcReject("result too big")
+    return value
+
+
+def _calc_as_decimal(value) -> Decimal:
+    if isinstance(value, _Percent):
+        return value.value / 100
+    return value
+
+
+def _eval_calc(node):
+    """AST ka sirf hisaab wala hissa chalao — naam, function call
+    (apne D/pct ke alawa), attribute wagera sab reject."""
+    if isinstance(node, ast.Expression):
+        return _eval_calc(node.body)
+    if isinstance(node, ast.Constant):
+        if isinstance(node.value, bool) or not isinstance(
+                node.value, (int, float)):
+            raise _CalcReject("bad constant")
+        return _calc_check(Decimal(str(node.value)))
+    if isinstance(node, ast.Call):
+        if (not isinstance(node.func, ast.Name)
+                or node.keywords or len(node.args) != 1):
+            raise _CalcReject("bad call")
+        if node.func.id == "D":
+            arg = node.args[0]
+            if not isinstance(arg, ast.Constant) or not isinstance(
+                    arg.value, str):
+                raise _CalcReject("bad number")
+            return _calc_check(Decimal(arg.value))
+        if node.func.id == "pct":
+            return _Percent(_calc_as_decimal(_eval_calc(node.args[0])))
+        raise _CalcReject("unknown function")
+    if isinstance(node, ast.UnaryOp) and isinstance(
+            node.op, (ast.UAdd, ast.USub)):
+        value = _eval_calc(node.operand)
+        if isinstance(node.op, ast.UAdd):
+            return value
+        if isinstance(value, _Percent):
+            return _Percent(-value.value)
+        return _calc_check(-value)
+    if isinstance(node, ast.BinOp):
+        left = _eval_calc(node.left)
+        right = _eval_calc(node.right)
+        if isinstance(node.op, (ast.Add, ast.Sub)):
+            sign = 1 if isinstance(node.op, ast.Add) else -1
+            if isinstance(right, _Percent) and not isinstance(
+                    left, _Percent):
+                # 1000 + 10% = 1100, 1000 - 10% = 900 (phone
+                # calculator wala hisaab, fees/discount ke kaam ka).
+                return _calc_check(
+                    left + sign * left * right.value / 100)
+            return _calc_check(_calc_as_decimal(left)
+                               + sign * _calc_as_decimal(right))
+        a, b = _calc_as_decimal(left), _calc_as_decimal(right)
+        if isinstance(node.op, ast.Mult):
+            return _calc_check(a * b)
+        if isinstance(node.op, ast.Div):
+            if b == 0:
+                raise _CalcZeroDivision
+            return _calc_check(a / b)
+        if isinstance(node.op, ast.Mod):
+            if b == 0:
+                raise _CalcZeroDivision
+            return _calc_check(a % b)
+        if isinstance(node.op, ast.Pow):
+            if a == 0 and b < 0:
+                raise _CalcZeroDivision
+            if abs(b) > 1000:
+                raise _CalcReject("power too big")
+            if a != 0 and abs(a) != 1:
+                # 9**9**9 jaisi cheez bot ko atkaye nahi: pehle
+                # andaza lagao jawab kitna bada hoga, hadd se
+                # bahar ho to bina hisaab kiye mana kar do.
+                estimate = float(b) * math.log10(abs(float(a)))
+                if estimate > 30 or estimate < -100:
+                    raise _CalcReject("power too big")
+            if b == b.to_integral_value():
+                return _calc_check(a ** int(b))
+            if a < 0:
+                raise _CalcReject("negative base, fractional power")
+            result = float(a) ** float(b)
+            if not math.isfinite(result):
+                raise _CalcReject("power too big")
+            return _calc_check(Decimal(str(result)))
+        raise _CalcReject("operator not allowed")
+    raise _CalcReject("not a calculation")
+
+
+def _calc_tokens(text: str) -> list:
+    tokens = []
+    pos = 0
+    while pos < len(text):
+        if text[pos].isspace():
+            pos += 1
+            continue
+        match = _CALC_TOKEN_RE.match(text, pos)
+        if not match or match.end() == pos:
+            raise _CalcReject("bad character")
+        kind = match.lastgroup
+        tokens.append((kind, match.group(kind)))
+        pos = match.end()
+    return tokens
+
+
+def _calc_transform(tokens: list):
+    """Token jaanch karke (python expression, dikhane wala text,
+    currency) banao. Equation na lage to _CalcReject."""
+    expr: list = []
+    display: list = []
+    currency = ""
+    expect_operand = True
+    depth = 0
+    binary_ops = 0
+    numbers = 0
+    paren_starts: list = []
+    last_primary_start = None
+
+    for index, (kind, raw) in enumerate(tokens):
+        nxt = tokens[index + 1] if index + 1 < len(tokens) else None
+        if kind == "currency":
+            if not expect_operand or nxt is None or nxt[0] != "number":
+                raise _CalcReject("currency not before a number")
+            if currency and currency != raw:
+                raise _CalcReject("mixed currency")
+            currency = raw
+            display.append(raw)
+            continue
+        if kind == "number":
+            if not expect_operand and not (
+                    tokens[index - 1][1] == ")"):
+                # Do number bagal me ("500 600") baatcheet hai,
+                # equation nahi. Bracket ke baad wala guna hai.
+                raise _CalcReject("two numbers together")
+            if not expect_operand:
+                expr.append("*")
+                binary_ops += 1
+            value = _calc_number_value(raw)
+            last_primary_start = len(expr)
+            expr.append(f"D('{value}')")
+            display.append(_calc_number_display(raw))
+            numbers += 1
+            expect_operand = False
+            continue
+        if kind == "word":
+            # of/ka/percent sirf upar wale percent pattern me chalte
+            # hain, aam equation me shabd aaya matlab baatcheet hai.
+            raise _CalcReject("word in equation")
+        if kind == "x":
+            if expect_operand:
+                raise _CalcReject("x without left side")
+            expr.append("*")
+            display.append(" × ")
+            binary_ops += 1
+            expect_operand = True
+            continue
+        # kind == "op"
+        if raw == "(":
+            if not expect_operand:
+                # 2(3+4) / (2)(3) — chhupa guna.
+                expr.append("*")
+                binary_ops += 1
+            paren_starts.append(len(expr))
+            expr.append("(")
+            display.append("(")
+            depth += 1
+            expect_operand = True
+        elif raw == ")":
+            if expect_operand or depth == 0:
+                raise _CalcReject("bad closing bracket")
+            last_primary_start = paren_starts.pop()
+            expr.append(")")
+            display.append(")")
+            depth -= 1
+            expect_operand = False
+        elif raw == "%":
+            if expect_operand or last_primary_start is None:
+                raise _CalcReject("percent without value")
+            if nxt is not None and (nxt[0] == "number"
+                                    or nxt[1] == "("):
+                # 10 % 3 — ye modulo hai, percent nahi.
+                expr.append("%")
+                display.append(" % ")
+                binary_ops += 1
+                expect_operand = True
+            else:
+                # 1000*5% / 1000+10% — percent. Pichhle hisse ko
+                # pct(...) me lapet do taaki jod-ghata me sahi
+                # hisaab lage.
+                expr.insert(last_primary_start, "pct(")
+                expr.append(")")
+                display.append("%")
+                expect_operand = False
+        elif raw in ("+", "-") and expect_operand:
+            expr.append(raw)
+            display.append(raw)
+            # expect_operand waisa hi: iske baad number/bracket aayega.
+        elif raw in ("+", "-", "*", "/", "**", "^", "×", "÷"):
+            if expect_operand:
+                raise _CalcReject("operator without left side")
+            symbol = {"*": "×", "×": "×", "/": "÷", "÷": "÷",
+                      "**": "^", "^": "^"}.get(raw, raw)
+            expr.append("**" if raw in ("**", "^") else
+                        "*" if raw in ("*", "×") else
+                        "/" if raw in ("/", "÷") else raw)
+            display.append(f" {symbol} ")
+            binary_ops += 1
+            expect_operand = True
+        else:
+            raise _CalcReject("bad operator")
+
+    if expect_operand or depth != 0:
+        raise _CalcReject("incomplete equation")
+    if binary_ops == 0 or numbers == 0:
+        # Sirf number ("500") ya sirf percent ("5%") par chup.
+        raise _CalcReject("no operator")
+    return "".join(expr), "".join(display).strip(), currency
+
+
+def calculator_reply(text: Optional[str]) -> Optional[str]:
+    """Message saaf equation ho to bold jawab, warna None (chup)."""
+    if not text or len(text) > _CALC_MAX_LEN or "\n" in text:
+        return None
+    cleaned = text.strip()
+    if not cleaned or cleaned.startswith("/"):
+        return None  # command hai, calculator ka kaam nahi
+    if "0x" in cleaned.lower():
+        return None  # wallet address hai
+    cleaned = cleaned.lstrip("=").strip()
+    while cleaned.endswith(("=", "?")):
+        cleaned = cleaned[:-1].strip()
+    if len(cleaned) < 3 or not any(c.isdigit() for c in cleaned):
+        return None
+    # Date jaisi cheez ("27/12", "27-12-2026") par shak hai to chup —
+    # faltu jawab sabse bura hai.
+    compact = re.sub(r"\s+", "", cleaned)
+    date_match = _CALC_DATE_RE.match(compact)
+    if date_match:
+        groups = [g for g in date_match.groups() if g is not None]
+        first, second = int(groups[0]), int(groups[1])
+        if len(groups) == 2 and 1 <= first <= 31 and 1 <= second <= 12:
+            return None
+        if len(groups) == 3 and (
+                (1 <= first <= 31 and 1 <= second <= 12)
+                or (first >= 1000 and 1 <= second <= 12
+                    and 1 <= int(groups[2]) <= 31)):
+            return None
+
+    try:
+        # Percent wale aasan pattern pehle: "5% of 1000",
+        # "1000 ka 5%".
+        pct_match = _CALC_PCT_OF_RE.match(cleaned)
+        ka_match = None if pct_match else _CALC_KA_PCT_RE.match(cleaned)
+        if pct_match or ka_match:
+            match = pct_match or ka_match
+            pct = _calc_number_value(match.group("pct"))
+            base = _calc_number_value(match.group("base"))
+            currency = match.group("currency") or ""
+            result = _calc_check(base * pct / 100)
+            pct_text = _calc_number_display(match.group("pct"))
+            base_text = currency + _calc_number_display(
+                match.group("base"))
+            shown = (f"{pct_text}% of {base_text}" if pct_match
+                     else f"{base_text} ka {pct_text}%")
+            return (f"<b>{html.escape(shown)} = "
+                    f"{html.escape(_format_calc_result(result, currency))}</b>")
+
+        expr, shown, currency = _calc_transform(_calc_tokens(cleaned))
+        tree = ast.parse(expr, mode="eval")
+        if len(list(ast.walk(tree))) > _CALC_MAX_NODES:
+            return None
+        with localcontext() as ctx:
+            ctx.prec = 60
+            value = _calc_as_decimal(_eval_calc(tree))
+        result = _format_calc_result(_calc_check(value), currency)
+        return f"<b>{html.escape(shown)} = {html.escape(result)}</b>"
+    except _CalcZeroDivision:
+        try:
+            _, shown, _ = _calc_transform(_calc_tokens(cleaned))
+        except _CalcReject:
+            return None
+        return (f"<b>{html.escape(shown)}</b> — "
+                "<b>cannot divide by zero</b>")
+    except (_CalcReject, SyntaxError, ValueError, InvalidOperation,
+            OverflowError, ZeroDivisionError):
+        return None
+
+
+async def on_plain_message(update: Update,
+                           context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Bina command wala message: saaf equation ho to jawab do,
+    baaki sab par chup raho."""
+    message = update.effective_message
+    user = update.effective_user
+    if message is None or user is None or getattr(user, "is_bot", False):
+        return
+    answer = calculator_reply(message.text)
+    if answer:
+        await reply(update, answer)
+
+
 # ------------------------------------------------------------------ balance
 
 def balance_keyboard(telegram_id: int, address: str) -> InlineKeyboardMarkup:
@@ -479,6 +893,7 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 "• <code>/history</code> — <b>every transaction, one by one (Today / Lifetime)</b>\n"
                 "• <code>/today</code> — <b>live on-chain hisaab: who owes you, who you owe (session running = fresh from /start until /end, otherwise last 24 hours)</b>\n"
                 "• <code>/profile</code> — <b>your profile card photo (pfp, balance, highest transaction)</b>\n"
+                "• <b>Just type an equation</b> like <code>3+5</code> or <code>1500*2.5</code> — <b>I will answer directly, no command needed</b>\n"
                 "• <code>/unlink</code> — <b>remove your address</b>"
                 "</blockquote>\n"
                 "<i>Whenever money moves in or out of a linked address, "
@@ -1708,6 +2123,15 @@ def build_application(token: Optional[str] = None) -> Application:
     app.add_handler(CommandHandler("profile", cmd_profile))
     app.add_handler(CallbackQueryHandler(on_tx_button, pattern=r"^tx:"))
     app.add_handler(CallbackQueryHandler(on_calculate_button, pattern=r"^(calc|hist):"))
+    # Calculator: bina command wala aam message. Command yahan kabhi
+    # nahi aayenge (filters.COMMAND hata diya hai), aur handler sirf
+    # saaf equation par jawab deta hai, baaki sab par chup rehta hai.
+    # Dhyaan: group me aam message bot ko dikhe iske liye BotFather
+    # me privacy mode Disable hona chahiye (reply wale /balance ke
+    # liye pehle se wahi setting chahiye thi).
+    app.add_handler(MessageHandler(
+        filters.TEXT & ~filters.COMMAND & filters.UpdateType.MESSAGE,
+        on_plain_message))
     app.add_error_handler(on_error)
     return app
 
