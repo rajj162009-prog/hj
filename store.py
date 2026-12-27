@@ -12,6 +12,7 @@ wahi methods use karte hain. Table pehli baar me apne aap ban jati hain.
 """
 from __future__ import annotations
 
+import json
 import sqlite3
 import threading
 import time
@@ -227,14 +228,10 @@ class Store:
         with self._lock:
             cur = self._execute(
                 "DELETE FROM users WHERE telegram_id = ?", (telegram_id,))
-            # Address gaya to chalu hisaab session bhi saaf — purane
-            # wallet ka session naye link par galti se na lage.
-            self._execute(
-                "DELETE FROM state WHERE key = ?",
-                (self._session_key(telegram_id),))
+            # Session pure GROUP ka hai, bande ka nahi — ek dost ke
+            # unlink se group ka chalu hisaab band nahi hona chahiye.
             self._conn.commit()
             self._users_cache = None
-            self._state_cache[self._session_key(telegram_id)] = None
             return cur.rowcount > 0
 
     def touch_username(self, telegram_id: int, username: Optional[str]) -> None:
@@ -541,85 +538,170 @@ class Store:
             self._set_state_locked(key, value, commit=commit)
 
     # ------------------------------------------------------- hisaab session
-    # /start se /end tak ka session: har user ka apna alag, shuru ka
-    # samay (epoch) state table me save rehta hai — DATABASE_URL
-    # (Postgres) par redeploy/restart ke baad bhi session nahi udta.
+    # /start se /end tak ka session PURE GROUP ka hai, ek bande ka
+    # nahi (Raj ki safaai 27 Dec): group me koi bhi /start dabaye to
+    # poore group ka hisaab shuru, koi bhi /end dabaye to band.
+    # Ek group ka ek hi session, chat_id ke hisaab se state table me
+    # save — DATABASE_URL (Postgres) par redeploy/restart ke baad bhi
+    # session nahi udta, aur dobara /start par reset kabhi nahi hota.
+    # Value JSON hai: shuru ka samay + kisne shuru kiya.
+    #
+    # Purana per-user session ("session:<telegram_id>") agar DB me
+    # pada ho aur wo banda isi group ka linked member ho, to pehli
+    # baar padhte hi wo group session me badal jata hai (sabse purana
+    # wala, usi bande ke naam ke saath) aur purani keys saaf ho jati
+    # hain — hisaab ka samay wahi purana rehta hai, kuch reset nahi.
 
     @staticmethod
-    def _session_key(telegram_id: int) -> str:
+    def _group_session_key(chat_id: int) -> str:
+        return f"group_session:{int(chat_id)}"
+
+    @staticmethod
+    def _legacy_session_key(telegram_id: int) -> str:
         return f"session:{int(telegram_id)}"
 
-    def _get_session_value_locked(self, telegram_id: int) -> Optional[str]:
-        """Session hamesha seedha DB se padho, cache se kabhi nahi.
+    @staticmethod
+    def _parse_group_session(value: Optional[str]) -> Optional[dict]:
+        if not value:
+            return None
+        try:
+            data = json.loads(value)
+            return {
+                "started_at": int(data["started_at"]),
+                "started_by_id": data.get("started_by_id"),
+                "started_by_username": data.get("started_by_username"),
+                "started_by_name": data.get("started_by_name"),
+            }
+        except (TypeError, ValueError, KeyError):
+            return None
 
-        27 Dec ko Raj ne bataya session reset ho jata hai. Cache
-        wala rasta iski kamzor kadi tha: restart/redeploy ke baad
-        naya process khaali cache se shuru hota hai, aur agar kisi
-        purane process/instance ke cache me session ka "khaali"
-        (None) pada reh gaya ho to dobara /start purane samay ko
-        naye samay se upar likh deta tha. DB hi asal sach hai;
-        4-6 logo ke bot par ek chhoti query ka bojh na ke barabar
-        hai. Cache sirf DB se padhi value se taaza hota hai, session
-        kabhi cache ke bharose mit-ta ya banta nahi."""
-        key = self._session_key(telegram_id)
+    def _read_group_session_locked(self, chat_id: int) -> Optional[dict]:
+        """Group session hamesha seedha DB se padho, cache se kabhi
+        nahi (27 Dec wala reset bug: khaali cache ke bharose purana
+        samay naye se badal jata tha). DB hi asal sach hai."""
+        key = self._group_session_key(chat_id)
         row = self._execute(
             "SELECT value FROM state WHERE key = ?", (key,)).fetchone()
         value = row["value"] if row else None
         self._state_cache[key] = value
-        return value
+        return self._parse_group_session(value)
 
-    def get_session(self, telegram_id: int) -> Optional[int]:
-        """Chalu session ka shuru samay (epoch), ya None. DB se fresh."""
-        with self._lock:
-            value = self._get_session_value_locked(telegram_id)
-        if value is None:
-            return None
-        try:
-            return int(value)
-        except (TypeError, ValueError):
-            return None
+    def _migrate_legacy_sessions_locked(
+            self, chat_id: int) -> Optional[dict]:
+        """Purane per-user session ko group session me badlo.
 
-    def start_session(self, telegram_id: int,
-                      now_epoch: Optional[int] = None) -> tuple[int, bool]:
-        """Session shuru karo. Pehle se chalu ho to purana samay hi
-        rehta hai — dobara /start dabane par RESET BILKUL NAHI.
-
-        INSERT ... ON CONFLICT DO NOTHING: DB khud purani value
-        bachata hai, chahe cache khaali/purana ho ya do instance
-        ek saath /start dabayein. Phir DB se padh kar wahi samay
-        lautao jo sach me save hai.
-        Returns (shuru_samay, naya_bana_ya_nahi)."""
-        started = int(now_epoch if now_epoch is not None
-                      else time.time())
-        key = self._session_key(telegram_id)
-        with self._lock:
+        Isi group ke linked members ke purane session dekho; sabse
+        purana wala group session ban jata hai, baaki purani keys
+        saaf. Group session pehle se ho to sirf purani keys saaf
+        hoti hain. Caller lock rakhe."""
+        members = [u for u in self._users_locked()
+                   if u.get("group_id") == chat_id]
+        legacy = []
+        for user in members:
+            key = self._legacy_session_key(user["telegram_id"])
+            row = self._execute(
+                "SELECT value FROM state WHERE key = ?",
+                (key,)).fetchone()
+            if row is None:
+                continue
+            try:
+                started_at = int(row["value"])
+            except (TypeError, ValueError):
+                started_at = None
+            legacy.append((key, user, started_at))
+        if not legacy:
+            return self._read_group_session_locked(chat_id)
+        existing = self._read_group_session_locked(chat_id)
+        valid = [(started_at, user) for _, user, started_at in legacy
+                 if started_at is not None]
+        session = existing
+        if existing is None and valid:
+            started_at, user = min(valid, key=lambda item: item[0])
+            session = {
+                "started_at": started_at,
+                "started_by_id": user["telegram_id"],
+                "started_by_username": user.get("username"),
+                "started_by_name": None,
+            }
             cur = self._execute(
                 "INSERT INTO state (key, value) VALUES (?, ?) "
                 "ON CONFLICT(key) DO NOTHING",
-                (key, str(started)),
+                (self._group_session_key(chat_id),
+                 json.dumps(session)),
+            )
+            if cur.rowcount == 0:
+                # Kisi aur ne beech me group session bana diya —
+                # wahi asal hai, use hi padho.
+                session = self._read_group_session_locked(chat_id)
+        for key, _, _ in legacy:
+            self._execute("DELETE FROM state WHERE key = ?", (key,))
+            self._state_cache[key] = None
+        self._conn.commit()
+        if session is not None:
+            self._state_cache[self._group_session_key(chat_id)] = \
+                json.dumps(session)
+        return session
+
+    def get_group_session(self, chat_id: int) -> Optional[dict]:
+        """Group ke chalu session ki jaankari, ya None. DB se fresh;
+        purana per-user session pada ho to pehle migrate hota hai."""
+        with self._lock:
+            return self._migrate_legacy_sessions_locked(int(chat_id))
+
+    def start_group_session(
+            self, chat_id: int, started_by_id: int,
+            started_by_username: Optional[str] = None,
+            started_by_name: Optional[str] = None,
+            now_epoch: Optional[int] = None) -> tuple[dict, bool]:
+        """Pure group ka session shuru karo. Pehle se chalu ho to
+        purana samay aur shuru karne wala hi rehta hai — koi bhi
+        dobara /start dabaye, RESET BILKUL NAHI.
+
+        INSERT ... ON CONFLICT DO NOTHING: DB khud purani value
+        bachata hai, chahe cache khaali/purana ho ya do bande ek
+        saath /start dabayein. Purana per-user session pada ho to
+        wahi group session ban ke laut-ta hai (created=False).
+        Returns (session_dict, naya_bana_ya_nahi)."""
+        chat_id = int(chat_id)
+        started = int(now_epoch if now_epoch is not None
+                      else time.time())
+        session = {
+            "started_at": started,
+            "started_by_id": int(started_by_id),
+            "started_by_username": started_by_username,
+            "started_by_name": started_by_name,
+        }
+        with self._lock:
+            existing = self._migrate_legacy_sessions_locked(chat_id)
+            if existing is not None:
+                return existing, False
+            cur = self._execute(
+                "INSERT INTO state (key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO NOTHING",
+                (self._group_session_key(chat_id),
+                 json.dumps(session)),
             )
             self._conn.commit()
             created = cur.rowcount > 0
-            value = self._get_session_value_locked(telegram_id)
-            try:
-                return int(value), created
-            except (TypeError, ValueError):
-                pass  # kharab purani value — neeche nayi likh do
-            self._set_state_locked(key, str(started))
-            return started, True
+            saved = self._read_group_session_locked(chat_id)
+            if saved is not None:
+                return saved, created
+            # Kharab purani value padi thi — nayi likh do.
+            self._set_state_locked(self._group_session_key(chat_id),
+                                   json.dumps(session))
+            return session, True
 
-    def end_session(self, telegram_id: int) -> Optional[int]:
-        """Session band karo; shuru samay lautao, session na ho to None."""
+    def end_group_session(self, chat_id: int) -> Optional[dict]:
+        """Group session band karo; session ki jaankari lautao,
+        session na ho to None."""
+        chat_id = int(chat_id)
         with self._lock:
-            value = self._get_session_value_locked(telegram_id)
-            if value is None:
+            session = self._migrate_legacy_sessions_locked(chat_id)
+            if session is None:
                 return None
             self._execute(
                 "DELETE FROM state WHERE key = ?",
-                (self._session_key(telegram_id),))
+                (self._group_session_key(chat_id),))
             self._conn.commit()
-            self._state_cache[self._session_key(telegram_id)] = None
-            try:
-                return int(value)
-            except (TypeError, ValueError):
-                return None
+            self._state_cache[self._group_session_key(chat_id)] = None
+            return session
