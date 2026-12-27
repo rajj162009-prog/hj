@@ -18,13 +18,21 @@ from typing import Any, Awaitable, Callable, Optional
 
 DEFAULT_RPC_URLS = [
     "https://bsc-dataseed.binance.org",
-    # 1rpc eth_getLogs par kaam karta hai; dataseed/defibit/ninicoin par
-    # USDT jaise busy token ke logs "limit exceeded" dete hain (live test
-    # 26 Dec 2026), isliye fallback me ye zaroori hai. Ankr ab API key
-    # mangta hai, isliye list se hataya.
+    # bsc-rpc.publicnode aur 1rpc eth_getLogs par bhi kaam karte hain;
+    # dataseed/defibit/ninicoin par USDT jaise busy token ke logs
+    # "limit exceeded" dete hain (live test 26-27 Dec 2026), isliye
+    # fallback me ye zaroori hain. Ankr ab API key mangta hai, isliye
+    # list se hataya. 27 Dec ko tracker ke pehle 3 endpoint Render par
+    # ek saath timeout ho gaye aur baaki list kabhi try hi nahi hui
+    # (max_endpoints=3), isliye list lambi hai aur mare endpoint ko
+    # cooldown me side karke baaki se kaam chalta hai (BscRpc dekho).
+    "https://bsc-rpc.publicnode.com",
+    "https://bsc-dataseed1.binance.org",
     "https://1rpc.io/bnb",
+    "https://bsc-dataseed2.binance.org",
     "https://bsc-dataseed1.defibit.io",
     "https://bsc-dataseed1.ninicoin.io",
+    "https://bsc.meowrpc.com",
     "https://bsc.publicnode.com",
 ]
 
@@ -61,6 +69,29 @@ _ADDRESS_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
 
 class RpcError(Exception):
     """All configured RPC endpoints failed for a call."""
+
+
+def _row_block(row: dict) -> int:
+    try:
+        return int(row.get("blockNumber") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def describe_exc(exc: BaseException) -> str:
+    """Exception ki asal wajah ek line me, log ke liye.
+
+    httpx ke timeout exception ka str() khaali hota hai — 27 Dec ke
+    Render logs me isliye har endpoint ke aage wajah blank dikhi aur
+    pata hi nahi chala ki timeout hai, 429 hai ya connection toota.
+    Ab type ka naam hamesha aata hai, HTTP status mile to wo bhi.
+    """
+    text = str(exc).strip()
+    status = getattr(getattr(exc, "response", None), "status_code", None)
+    label = type(exc).__name__
+    if status is not None and str(status) not in text:
+        label = f"{label} HTTP {status}"
+    return f"{label}: {text}" if text else label
 
 
 class InvalidAddress(ValueError):
@@ -290,6 +321,15 @@ class BscRpc:
         self._ids = itertools.count(1)
         self._preferred = 0  # index of last endpoint that worked
         self._client = None  # shared httpx.AsyncClient, lazily created
+        # Endpoint cooldown: jo endpoint timeout/429/5xx de, use kuch
+        # der side kar do (15 sec, har lagatar fail par dugna, zyada
+        # se zyada 120 sec) aur baaki se kaam chalao. Pehle har poll
+        # wahi mare 3 endpoint 4-4 sec try karta tha — 12 sec ka poll,
+        # notification band, aur rate-limit aur gehra. JSON-RPC error
+        # (jaise getLogs "limit exceeded") par cooldown nahi lagta,
+        # wo method ki hadd hai, endpoint mara nahi hai.
+        self._down_until: dict[int, float] = {}
+        self._fail_streak: dict[int, int] = {}
         # Balance ka bahut chhota cache (4 sec): bot sirf 4-6 dosto
         # ke liye hai, isliye /balance ke turant baad /profile ya
         # /housebalance aaye to wahi jawab muft mil jata hai. Purana
@@ -339,12 +379,29 @@ class BscRpc:
             return self._transport(url, payload)
         return self._default_transport(url, payload)
 
+    def _mark_down(self, idx: int) -> None:
+        streak = self._fail_streak.get(idx, 0) + 1
+        self._fail_streak[idx] = streak
+        cooldown = min(120.0, 15.0 * (2 ** (streak - 1)))
+        self._down_until[idx] = time.monotonic() + cooldown
+
+    def _mark_up(self, idx: int) -> None:
+        self._fail_streak.pop(idx, None)
+        self._down_until.pop(idx, None)
+        self._preferred = idx
+
     def _endpoint_order(self, max_endpoints: Optional[int]) -> list[int]:
         order = (list(range(self._preferred, len(self.urls)))
                  + list(range(self._preferred)))
+        now = time.monotonic()
+        healthy = [i for i in order if self._down_until.get(i, 0) <= now]
+        if not healthy:
+            # Sab cooldown me hain: sirf sabse pehle theek hone wale
+            # ko ek probe call karo, saaro ko 3-3 sec mat ghumao.
+            return [min(order, key=lambda i: self._down_until.get(i, 0))]
         if max_endpoints is not None:
-            order = order[:max_endpoints]
-        return order
+            healthy = healthy[:max_endpoints]
+        return healthy
 
     async def call(self, method: str, params: list,
                    timeout: Optional[float] = None,
@@ -365,20 +422,25 @@ class BscRpc:
                 data = await asyncio.wait_for(
                     self._send(url, payload), timeout=per_endpoint)
             except Exception as exc:  # network error, timeout, HTTP error
-                errors.append(f"{url}: {exc}")
+                # Wajah hamesha likho (timeout ka str khaali hota hai),
+                # aur endpoint ko cooldown me dalo taaki agla poll
+                # wahi mare endpoint phir na ghumaye.
+                errors.append(f"{url}: {describe_exc(exc)}")
+                self._mark_down(idx)
                 continue
             if not isinstance(data, dict):
-                errors.append(f"{url}: bad response")
+                errors.append(f"{url}: bad response {type(data).__name__}")
+                self._mark_down(idx)
                 continue
             if data.get("error"):
                 err = data["error"]
                 msg = err.get("message", str(err)) if isinstance(err, dict) else str(err)
                 # A JSON-RPC error (e.g. log range too large) will fail on
                 # every endpoint the same way; still try the next one, then
-                # surface the message.
+                # surface the message. Endpoint zinda hai, cooldown nahi.
                 errors.append(f"{url}: {msg}")
                 continue
-            self._preferred = idx
+            self._mark_up(idx)
             return data.get("result")
         raise RpcError("All BSC RPC endpoints failed. " + " | ".join(errors[-3:]))
 
@@ -474,9 +536,14 @@ class BscRpc:
                         continue
                     exc = task.exception()
                     if exc is None:
-                        self._preferred = idx
+                        self._mark_up(idx)
                         return task.result()
-                    errors.append(str(exc) or type(exc).__name__)
+                    errors.append(describe_exc(exc))
+                    if not isinstance(exc, RpcError):
+                        # Transport fail (timeout/429): cooldown.
+                        # RpcError matlab endpoint zinda hai, batch
+                        # ya method ki dikkat hai — side mat karo.
+                        self._mark_down(idx)
                 if not pending:
                     start_next()
         finally:
@@ -652,6 +719,11 @@ class BnbScanHistoryClient:
         # block ka samay mangte the — ab ek request, baaki cache se.
         self._coverage_cache: dict[int, tuple[float, int]] = {}
         self._coverage_lock = asyncio.Lock()
+        # Ek samay par zyada se zyada 4 BNBScan call: /end par 6 dosto
+        # ke scan parallel chalte hain aur har scan 3 feed mangta hai
+        # — 18 call ek saath jaane par 503 aaya (27 Dec). Hadd bandhne
+        # se call kataar me chalti hain, jawab phir bhi tez aata hai.
+        self._send_semaphore = asyncio.Semaphore(4)
 
     async def _default_transport(self, url: str, params: dict) -> Any:
         import httpx  # lazy, BscRpc ki tarah
@@ -677,32 +749,36 @@ class BnbScanHistoryClient:
         return self._default_transport(url, params)
 
     async def _get(self, url: str, params: dict, deadline: float) -> dict:
-        """Ek GET, ek retry ke saath (network/429/5xx par), deadline
-        ke andar. Jawab hamesha dict; warna LiveHistoryError."""
+        """Ek GET, do retry ke saath (network/429/5xx par), deadline
+        ke andar. Retry ke beech backoff (0.5 sec, phir 1.5 sec) taaki
+        503 dene wale server par turant phir bojh na pade. Jawab
+        hamesha dict; warna LiveHistoryError asal wajah ke saath."""
         last_error: Optional[Exception] = None
-        for attempt in range(2):
+        for attempt in range(3):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise LiveHistoryError("live history lookup timed out",
                                        retryable=True)
             try:
-                data = await asyncio.wait_for(
-                    self._send(url, params),
-                    timeout=min(self.request_timeout, remaining))
+                async with self._send_semaphore:
+                    data = await asyncio.wait_for(
+                        self._send(url, params),
+                        timeout=min(self.request_timeout, remaining))
             except LiveHistoryError as exc:
                 last_error = exc
                 if not exc.retryable:
                     raise
             except Exception as exc:  # network, timeout, HTTP, bad JSON
-                last_error = LiveHistoryError(str(exc) or type(exc).__name__,
+                last_error = LiveHistoryError(describe_exc(exc),
                                               retryable=True)
             else:
                 if isinstance(data, dict):
                     return data
                 last_error = LiveHistoryError("bad response from BNBScan",
                                               retryable=True)
-            if attempt == 0:
-                await asyncio.sleep(min(0.5, max(
+            if attempt < 2:
+                backoff = 0.5 if attempt == 0 else 1.5
+                await asyncio.sleep(min(backoff, max(
                     0.0, deadline - time.monotonic())))
         raise last_error or LiveHistoryError("live history lookup failed",
                                              retryable=True)
@@ -867,6 +943,12 @@ class BnbScanHistoryClient:
                 continue
             transfers.append({
                 "tx_hash": row.get("hash") or "",
+                # Tracker backfill ke liye: block/kind/log_index
+                # block-scan wale record jaisi hi rakhi hai taaki
+                # dedupe dono raste par ek jaisa lage.
+                "log_index": -1,
+                "kind": "native",
+                "block_number": _row_block(row),
                 "token_symbol": NATIVE_SYMBOL,
                 "from_addr": from_addr,
                 "to_addr": to_addr,
@@ -889,6 +971,9 @@ class BnbScanHistoryClient:
                     continue
                 transfers.append({
                     "tx_hash": row.get("hash") or "",
+                    "log_index": -2,
+                    "kind": "token",
+                    "block_number": _row_block(row),
                     "token_symbol": symbol,
                     "from_addr": from_addr,
                     "to_addr": to_addr,
