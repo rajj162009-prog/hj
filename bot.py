@@ -137,20 +137,25 @@ def _fmt_ist(epoch: int) -> str:
 
 
 def _duration_text(seconds: int) -> str:
-    """Session kitni der se chalu hai — '2 days 4 hours' / '31 hours'
-    / '45 minutes'."""
+    """Session kitni der se chalu hai, saaf shabdon me:
+    '45 minutes' / '2 hours 15 minutes' / '2 days 4 hours'."""
     seconds = max(0, int(seconds))
     if seconds < 3600:
         minutes = max(1, seconds // 60)
         return f"{minutes} minute" + ("" if minutes == 1 else "s")
     days, rest = divmod(seconds, 86400)
-    hours = rest // 3600
+    hours, rest = divmod(rest, 3600)
+    minutes = rest // 60
+    parts = []
     if days:
-        text = f"{days} day" + ("" if days == 1 else "s")
-        if hours:
-            text += f" {hours} hour" + ("" if hours == 1 else "s")
-        return text
-    return f"{hours} hour" + ("" if hours == 1 else "s")
+        parts.append(f"{days} day" + ("" if days == 1 else "s"))
+    if hours:
+        parts.append(f"{hours} hour" + ("" if hours == 1 else "s"))
+    # Din wale session me minute faltu hai; ghante wale me minute
+    # zaroor dikhao taaki "2 hours 15 minutes" saaf pata chale.
+    if minutes and not days:
+        parts.append(f"{minutes} minute" + ("" if minutes == 1 else "s"))
+    return " ".join(parts)
 
 
 # Hisaab session ka scan /start dabane ke usi pal se FRESH shuru
@@ -494,12 +499,13 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     started, created = store.start_session(user.id, now_epoch)
     if created:
         text = ("▶️ <b>Hisaab session started!</b>\n"
-                f"<blockquote>{_session_line(started, now_epoch)}\n"
+                f"<blockquote><b>Started {_fmt_ist(started)}</b>\n"
                 "<b>The hisaab counts fresh from this moment, and "
                 "keeps adding until you send</b> <code>/end</code>"
                 "<b> — even if the session runs for days.</b>"
                 "</blockquote>\n"
-                "<i>Send</i> <code>/end</code> <i>when the hisaab is "
+                "<i>Send</i> <code>/today</code> <i>to see the "
+                "hisaab, and</i> <code>/end</code> <i>when it is "
                 "done to see the final report.</i> · <code>/help</code>")
         if not store.get_by_id(user.id):
             text += ("\n⚠️ <b>You have not linked an address yet</b> — "
@@ -508,13 +514,15 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await reply(update, text)
     else:
         await reply(update,
-                    "⏳ <b>Your hisaab session is already running.</b>\n"
-                    f"<blockquote>{_session_line(started, now_epoch)}\n"
+                    "⏳ <b>Session already running</b>\n"
+                    f"<blockquote><b>Started {_fmt_ist(started)} · "
+                    f"running for "
+                    f"{_duration_text(now_epoch - started)}</b>\n"
                     "<b>It was not reset</b> — <code>/today</code> "
                     "<b>still counts from the original start.</b>"
                     "</blockquote>\n"
-                    "<i>Send</i> <code>/end</code> <i>to finish and see "
-                    "the final hisaab.</i>")
+                    "<i>Send</i> <code>/today</code> <i>to see the "
+                    "hisaab,</i> <code>/end</code> <i>to close it.</i>")
 
 
 async def cmd_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
