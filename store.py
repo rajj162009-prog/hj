@@ -296,6 +296,33 @@ class Store:
 
     # --------------------------------------------------------- transactions
 
+    def has_observed(self, tx: dict) -> bool:
+        """Ye transfer pehle se recorded hai kya — kisi bhi raste se.
+
+        Ek hi transfer teen raste se aa sakta hai: block input
+        (log_index -2/-1), Transfer log (asli log_index) aur BNBScan
+        backfill (-2/-1). Sirf (tx_hash, log_index) wali unique hadd
+        se log wala record backfill ko nahi rokta tha, isliye hash +
+        token + dono address + amount milakar dekho. Asli log_index
+        wale do alag transfer (batch) phir bhi alag rahenge, kyunki
+        unke log_index alag hain aur dono >= 0 hain.
+        """
+        with self._lock:
+            row = self._execute(
+                """
+                SELECT 1 FROM observed_txs
+                WHERE tx_hash = ? AND token_symbol = ?
+                  AND from_addr = ? AND to_addr = ?
+                  AND amount_wei = ?
+                  AND (log_index = ? OR log_index < 0 OR ? < 0)
+                LIMIT 1
+                """,
+                (tx["tx_hash"], tx["token_symbol"], tx["from_addr"],
+                 tx["to_addr"], str(tx["amount_wei"]),
+                 tx["log_index"], tx["log_index"]),
+            ).fetchone()
+            return row is not None
+
     def insert_observed(self, tx: dict) -> bool:
         """Insert an observed transfer. False if it was already recorded
         (this is what stops duplicate group notifications after a restart)."""
