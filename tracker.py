@@ -9,8 +9,10 @@ e.g. "@abc sent 50 USDT to @def".
 """
 from __future__ import annotations
 
+import asyncio
 import html
 import logging
+import time
 from typing import Optional
 
 from bsc import (
@@ -33,6 +35,21 @@ log = logging.getLogger("tracker")
 LAST_BLOCK_KEY = "last_processed_block"
 MAX_BLOCKS_PER_POLL = 60      # catch-up chunk; next poll continues
 LOG_CHUNK_BLOCKS = 20         # eth_getLogs range per call (public RPC friendly)
+# Isse bada antar (block me) ho jaye — tracker fail raha, Render soya,
+# redeploy hua — to block-by-block RPC scan ke bajaye BNBScan se
+# backfill hota hai, taaki miss hui transaction bhi aa jaye aur
+# public RPC par hazaaro full-block ki baadh bhi na aaye.
+BACKFILL_GAP_BLOCKS = 240
+# BNBScan index chain tip se kuch block peeche rehta hai, isliye
+# backfill aakhri itne block chhod deta hai; wo agle aam poll me
+# RPC se scan hote hain, kuch miss nahi hota.
+BACKFILL_TAIL_BLOCKS = 60
+# Transfer-log scan kitni der me ek baar: direct transfer block
+# input se turant pakda jata hai, logs sirf router/swap ke andar
+# wale transfer ke liye hain. Har poll logs mangne se public RPC
+# par bojh chaar guna ho gaya tha (27 Dec rate-limit), isliye logs
+# ab jama karke itni der me ek baar aate hain.
+LOGS_INTERVAL_SECONDS = 20.0
 
 
 def display_name(user: Optional[dict], address: str) -> str:
@@ -183,142 +200,40 @@ class Tracker:
     # confirmations=1: bot 4-6 dosto ke liye hai, notification turant
     # chahiye. BSC par 1 block ke baad reorg na ke barabar hota hai.
     def __init__(self, rpc: BscRpc, store: Store, confirmations: int = 1,
-                 default_group_id: Optional[int] = None) -> None:
+                 default_group_id: Optional[int] = None,
+                 history=None,
+                 logs_interval: float = LOGS_INTERVAL_SECONDS,
+                 backfill_gap_blocks: int = BACKFILL_GAP_BLOCKS) -> None:
         self.rpc = rpc
         self.store = store
         self.confirmations = confirmations
         self.default_group_id = default_group_id
+        # BNBScan history client (bot.py se wahi jo /today use karta
+        # hai): bada antar padne par miss hui transaction backfill
+        # karne ke liye. None ho to sirf RPC chunk catch-up chalta hai.
+        self.history = history
+        self.logs_interval = logs_interval
+        self.backfill_gap_blocks = backfill_gap_blocks
+        self._last_logs_at = 0.0
+        self._pending_logs_from: Optional[int] = None
 
-    async def poll_once(self) -> list[tuple[list[int], str, str]]:
-        """Process new blocks once.
-
-        Returns [(group_ids, message_html, tx_hash), ...] for the bot to
-        send (tx_hash "View Transaction" button ke liye hai).
-        Only brand-new transfers are returned (dedup lives in the DB), so a
-        restart never re-announces an old transaction.
-        """
-        users = self.store.all_users()
-        if not users:
-            # Still advance the cursor so we do not replay ancient history
-            # when the first user links later.
-            latest = await self.rpc.block_number(
-                timeout=4.0, max_endpoints=3)
-            self.store.set_state(LAST_BLOCK_KEY, str(latest), commit=False)
-            return []
-
-        latest = await self.rpc.block_number(timeout=4.0, max_endpoints=3)
-        target = latest - self.confirmations
-        saved = self.store.get_state(LAST_BLOCK_KEY)
-        if saved is None:
-            # First run: start from now, do not announce history.
-            self.store.set_state(LAST_BLOCK_KEY, str(target), commit=False)
-            return []
-        start = int(saved) + 1
-        if start > target:
-            return []
-        end = min(target, start + MAX_BLOCKS_PER_POLL - 1)
-
-        users_by_address = {u["address"]: u for u in users}
-        linked = set(users_by_address)
-        found: list[dict] = []
-
-        # Native BNB: full blocks, thoda parallel taaki catch-up tez ho.
-        import asyncio
-
-        semaphore = asyncio.Semaphore(10)
-
-        async def fetch_block(number):
-            async with semaphore:
-                # Timeout bandha: atka endpoint poora poll na roke
-                # (pehle 8 sec x 5 endpoint = 40 sec tak atak sakta tha).
-                return await self.rpc.get_block(
-                    number, timeout=4.0, max_endpoints=3)
-
-        blocks = await asyncio.gather(
-            *(fetch_block(n) for n in range(start, end + 1)))
-        native = []
-        for block in blocks:
-            if block:
-                native.extend(native_transfers(block, linked))
-                native.extend(token_transfers_from_block(block, linked))
-        # Failed (reverted) transaction me value transfer nahi hota —
-        # receipt status check karke hi announce karo, warna jhoothi
-        # notification jayegi. Receipts parallel, ek ke baad ek nahi.
-        if native:
-            receipts = await asyncio.gather(*(
-                self.rpc.get_receipt(tx["tx_hash"], timeout=4.0,
-                                     max_endpoints=3)
-                for tx in native))
-            for tx, receipt in zip(native, receipts):
-                if receipt is not None and parse_hex_int(
-                        receipt.get("status", "0x1")) == 1:
-                    found.append(tx)
-
-        # BEP20 tokens: Transfer logs, linked addresses par filtered,
-        # chhote ranges me; limit error aaye to range aadha karke retry.
-        async def logs_range(token_addr, lo, hi):
-            try:
-                return await self.rpc.get_transfer_logs(
-                    token_addr, lo, hi, addresses=sorted(linked),
-                    timeout=4.0, max_endpoints=3)
-            except RpcError:
-                if lo >= hi:
-                    raise
-                mid = (lo + hi) // 2
-                left, right = await asyncio.gather(
-                    logs_range(token_addr, lo, mid),
-                    logs_range(token_addr, mid + 1, hi))
-                return left + right
-
-        # Logs best-effort hain: public RPC limit de to poll fail nahi
-        # hoga, block-input se pakde gaye transfers phir bhi announce
-        # honge. Dono jagah se aaya ek hi transfer ek baar hi jayega.
-        # Dono token aur saare chunk parallel (4-6 logo ka bot hai,
-        # public RPC par bojh na ke barabar) — pehle ek ke baad ek
-        # chalte the, har poll me 2+ round-trip jud jate the.
-        seen = {(t["tx_hash"], t["token_symbol"], t["from_addr"],
-                 t["to_addr"], t["amount_wei"]) for t in found}
-        log_jobs = []
-        for symbol, token in TOKENS.items():
-            chunk_start = start
-            while chunk_start <= end:
-                chunk_end = min(end, chunk_start + LOG_CHUNK_BLOCKS - 1)
-                log_jobs.append((symbol, token["address"],
-                                 chunk_start, chunk_end))
-                chunk_start = chunk_end + 1
-
-        async def run_log_job(symbol, token_addr, lo, hi):
-            try:
-                return symbol, await logs_range(token_addr, lo, hi)
-            except RpcError as exc:
-                log.warning("getLogs fail (%s %s-%s), block-input "
-                            "transfers par bharosa: %s",
-                            symbol, lo, hi, exc)
-                return symbol, []
-
-        for symbol, entries in await asyncio.gather(
-                *(run_log_job(*job) for job in log_jobs)):
-            for entry in entries:
-                parsed = parse_transfer_log(entry, symbol, linked)
-                if not parsed:
-                    continue
-                key = (parsed["tx_hash"], parsed["token_symbol"],
-                       parsed["from_addr"], parsed["to_addr"],
-                       parsed["amount_wei"])
-                if key in seen:
-                    continue
-                seen.add(key)
-                found.append(parsed)
-
+    def _notifications(self, found: list[dict],
+                       users_by_address: dict) -> list[tuple[list[int], str, str]]:
+        """Mile hue transfer DB me dalo, naye walon ki notification
+        purani-se-nayi kram me banao. Dedupe hash+token+address+amount
+        par hai (store.has_observed), isliye backfill se aaya wahi
+        transfer jo pehle bhej diya gaya tha dobara nahi jayega."""
         notifications: list[tuple[list[int], str, str]] = []
-        for tx in sorted(found, key=lambda t: (t["block_number"], t["log_index"])):
+        for tx in sorted(found, key=lambda t: (t["block_number"],
+                                               t["log_index"])):
+            if self.store.has_observed(tx):
+                continue  # pehle bhej di gayi hai, dohri nahi
             if not self.store.insert_observed(tx):
-                continue  # already announced before a restart
+                continue
             if not meets_min_tx_amount(tx["amount_wei"],
                                        symbol=tx["token_symbol"]):
-                # 0.01 se kam: DB me save ho gayi (dedupe ke liye), lekin
-                # group notification nahi jayegi aur list/total me bhi
-                # nahi dikhegi (filter store me hai).
+                # 0.01 se kam: DB me save ho gayi (dedupe ke liye),
+                # lekin group notification nahi jayegi.
                 continue
             group_ids = set()
             for addr in (tx["from_addr"], tx["to_addr"]):
@@ -332,6 +247,215 @@ class Tracker:
                     (sorted(group_ids),
                      build_notification(tx, users_by_address),
                      tx["tx_hash"]))
+        return notifications
+
+    async def _backfill(self, start: int, target: int,
+                        users: list[dict]) -> Optional[list]:
+        """Bada antar: miss hui transaction BNBScan se le aao.
+
+        Cursor yahin se aage badhta hai aur sirf safal backfill ke
+        baad — fail ho to None, cursor wahi rehta hai aur aam RPC
+        chunk catch-up usi antar ko tukdo me scan karta hai, kuch
+        miss nahi hota. Aakhri BACKFILL_TAIL_BLOCKS chhod diye jate
+        hain kyunki BNBScan index tip se peeche rehta hai; wo agle
+        poll me RPC se aate hain.
+        """
+        if self.history is None:
+            return None
+        end = target - BACKFILL_TAIL_BLOCKS
+        if end < start:
+            return None
+        # Shuru ka samay andaze se: BSC block ~0.45 sec ka hai, 1 sec
+        # per block ka andaza seema ko purana rakhta hai, aur asal
+        # katai block number se hoti hai isliye zyada purana lene se
+        # galat transfer nahi aata, sirf kuch extra row aati hai.
+        since_epoch = int(time.time()) - (target - start + 120)
+        users_by_address = {u["address"]: u for u in users}
+        found: dict[tuple, dict] = {}
+        try:
+            # Ek-ek karke, halki der ke saath: 6 dosto ke 18 feed ek
+            # saath mangne par BNBScan 503 deta hai.
+            for user in users:
+                transfers = await self.history.fetch_transfers(
+                    user["address"], since_epoch, timeout=45.0)
+                for tx in transfers:
+                    if not (start <= tx.get("block_number", 0) <= end):
+                        continue
+                    if (tx["from_addr"] not in users_by_address
+                            and tx["to_addr"] not in users_by_address):
+                        continue
+                    key = (tx["tx_hash"], tx["token_symbol"],
+                           tx["from_addr"], tx["to_addr"],
+                           tx["amount_wei"])
+                    found[key] = tx
+                await asyncio.sleep(0.3)
+        except Exception as exc:
+            log.warning("BNBScan backfill fail (%s), RPC chunk "
+                        "catch-up chalega, cursor wahi hai: %s",
+                        type(exc).__name__, exc)
+            return None
+        notifications = self._notifications(list(found.values()),
+                                            users_by_address)
+        # Backfill safal: cursor pakka save karo (commit ke saath),
+        # taaki restart par yahi antar dobara na scan ho.
+        self.store.set_state(LAST_BLOCK_KEY, str(end), commit=True)
+        if self._pending_logs_from is not None \
+                and self._pending_logs_from <= end:
+            self._pending_logs_from = end + 1
+        log.info("Backfill ho gaya: block %s-%s, %s miss notification.",
+                 start, end, len(notifications))
+        return notifications
+
+    async def poll_once(self) -> list[tuple[list[int], str, str]]:
+        """Process new blocks once.
+
+        Returns [(group_ids, message_html, tx_hash), ...] for the bot to
+        send (tx_hash "View Transaction" button ke liye hai).
+        Only brand-new transfers are returned (dedup lives in the DB), so a
+        restart never re-announces an old transaction.
+        """
+        users = self.store.all_users()
+        if not users:
+            # Still advance the cursor so we do not replay ancient history
+            # when the first user links later.
+            latest = await self.rpc.block_number(timeout=3.0)
+            self.store.set_state(LAST_BLOCK_KEY, str(latest), commit=False)
+            return []
+
+        # timeout 3 sec, endpoint ki koi hadd nahi: mare endpoint
+        # cooldown me side rehte hain, baaki list se jawab aata hai.
+        # Pehle max_endpoints=3 tha — pehle 3 mare to tracker hamesha
+        # ke liye band, baaki endpoint kabhi try hi nahi hue.
+        # Fail ho to cursor aage NAHI badhta, isliye theek hote hi
+        # beech ke saare block scan hokar miss notification aati hai.
+        latest = await self.rpc.block_number(timeout=3.0)
+        target = latest - self.confirmations
+        saved = self.store.get_state(LAST_BLOCK_KEY)
+        if saved is None:
+            # First run: start from now, do not announce history.
+            self.store.set_state(LAST_BLOCK_KEY, str(target), commit=False)
+            return []
+        start = int(saved) + 1
+        if start > target:
+            return []
+        if target - start + 1 > self.backfill_gap_blocks:
+            backfilled = await self._backfill(start, target, users)
+            if backfilled is not None:
+                return backfilled
+            # Backfill na ho paya to neeche wala RPC chunk catch-up
+            # usi antar ko 60-60 block karke scan karega.
+        end = min(target, start + MAX_BLOCKS_PER_POLL - 1)
+
+        users_by_address = {u["address"]: u for u in users}
+        linked = set(users_by_address)
+        found: list[dict] = []
+
+        # Native BNB: full blocks, halka parallel. Semaphore 4 hai,
+        # 10 nahi: har full block ~250 KB ka hota hai aur 10 ek saath
+        # mangne se public RPC rate-limit mar deta hai (27 Dec).
+        semaphore = asyncio.Semaphore(4)
+
+        async def fetch_block(number):
+            async with semaphore:
+                return await self.rpc.get_block(number, timeout=3.0)
+
+        blocks = await asyncio.gather(
+            *(fetch_block(n) for n in range(start, end + 1)))
+        native = []
+        for block in blocks:
+            if block:
+                native.extend(native_transfers(block, linked))
+                native.extend(token_transfers_from_block(block, linked))
+        # Failed (reverted) transaction me value transfer nahi hota —
+        # receipt status check karke hi announce karo, warna jhoothi
+        # notification jayegi. Receipts parallel, ek ke baad ek nahi.
+        if native:
+            receipts = await asyncio.gather(*(
+                self.rpc.get_receipt(tx["tx_hash"], timeout=3.0)
+                for tx in native))
+            for tx, receipt in zip(native, receipts):
+                if receipt is not None and parse_hex_int(
+                        receipt.get("status", "0x1")) == 1:
+                    found.append(tx)
+
+        # BEP20 tokens: Transfer logs, linked addresses par filtered,
+        # chhote ranges me; limit error aaye to range aadha karke retry.
+        async def logs_range(token_addr, lo, hi):
+            try:
+                return await self.rpc.get_transfer_logs(
+                    token_addr, lo, hi, addresses=sorted(linked),
+                    timeout=3.0)
+            except RpcError as exc:
+                # Range aadha sirf tab karo jab dikkat range ki ho.
+                # "limit exceeded" par aadha karne se call dugni hoti
+                # jati thi aur rate-limit aur gehra hota tha.
+                msg = str(exc).lower()
+                if lo >= hi or not any(k in msg for k in
+                                       ("range", "too many", "size")):
+                    raise
+                mid = (lo + hi) // 2
+                left, right = await asyncio.gather(
+                    logs_range(token_addr, lo, mid),
+                    logs_range(token_addr, mid + 1, hi))
+                return left + right
+
+        # Logs best-effort hain: public RPC limit de to poll fail nahi
+        # hoga, block-input se pakde gaye transfers phir bhi announce
+        # honge. Dono jagah se aaya ek hi transfer ek baar hi jayega.
+        seen = {(t["tx_hash"], t["token_symbol"], t["from_addr"],
+                 t["to_addr"], t["amount_wei"]) for t in found}
+        # Logs jama karke logs_interval me ek baar: direct transfer
+        # block input se isi poll me aa gaya hai, logs sirf andar
+        # wale (router/swap) transfer ke liye hain. Pending range
+        # yaad rehta hai, isliye koi block log-scan se chhootta nahi.
+        if self._pending_logs_from is None:
+            self._pending_logs_from = start
+        log_jobs = []
+        now = time.monotonic()
+        if now - self._last_logs_at >= self.logs_interval:
+            self._last_logs_at = now
+            logs_from = min(self._pending_logs_from, start)
+            for symbol, token in TOKENS.items():
+                chunk_start = logs_from
+                while chunk_start <= end:
+                    chunk_end = min(end, chunk_start + LOG_CHUNK_BLOCKS - 1)
+                    log_jobs.append((symbol, token["address"],
+                                     chunk_start, chunk_end))
+                    chunk_start = chunk_end + 1
+        async def run_log_job(symbol, token_addr, lo, hi):
+            try:
+                return symbol, await logs_range(token_addr, lo, hi), True
+            except RpcError as exc:
+                log.warning("getLogs fail (%s %s-%s), block-input "
+                            "transfers par bharosa: %s",
+                            symbol, lo, hi, exc)
+                return symbol, [], False
+
+        log_results = await asyncio.gather(
+            *(run_log_job(*job) for job in log_jobs))
+        if log_jobs:
+            if all(ok for _, _, ok in log_results):
+                self._pending_logs_from = end + 1
+            else:
+                # Fail wala hissa agle logs round me phir try hoga,
+                # lekin range bina hadd nahi badhegi (dedupe dohri
+                # notification rokta hai).
+                self._pending_logs_from = max(
+                    min(self._pending_logs_from, start), end - 199)
+        for symbol, entries, _ok in log_results:
+            for entry in entries:
+                parsed = parse_transfer_log(entry, symbol, linked)
+                if not parsed:
+                    continue
+                key = (parsed["tx_hash"], parsed["token_symbol"],
+                       parsed["from_addr"], parsed["to_addr"],
+                       parsed["amount_wei"])
+                if key in seen:
+                    continue
+                seen.add(key)
+                found.append(parsed)
+
+        notifications = self._notifications(found, users_by_address)
 
         # Cursor commit ke bina: crash ho to block dobara process
         # hoga, lekin dedupe DB me hai isliye notification dobara
@@ -339,34 +463,60 @@ class Tracker:
         self.store.set_state(LAST_BLOCK_KEY, str(end), commit=False)
         return notifications
 
-    async def run_forever(self, send, poll_seconds: float = 1.5) -> None:
+    @staticmethod
+    def _backoff_seconds(poll_seconds: float, failures: int) -> float:
+        """Lagatar fail par ruk-ruk ke try: 3, 6, 12, 24, 48, phir
+        60 sec par ruk jao. Turant phir try karne se rate-limit aur
+        gehra hota hai; cursor fail par aage nahi badhta, isliye
+        der se try karne par bhi koi transaction miss nahi hoti."""
+        return min(60.0, poll_seconds * (2 ** max(0, failures - 1)))
+
+    async def run_forever(self, send, poll_seconds: float = 3.0) -> None:
         """Background loop.
 
         `send(group_id, html_text, tx_hash)` is an async callable.
-        Poll ka samay ghata kar sota hai — poll 1 sec chala to agla
-        0.5 sec me, taaki notification turant aaye. Saari
-        notifications parallel bheji jati hain.
+        Poll 3 sec ka hai: notification kuch second me aa jati hai
+        aur public RPC par bojh bhi halka rehta hai (1.5 sec wale
+        poll + har poll logs ne 27 Dec ko rate-limit mar diya tha).
+        Fail hone par backoff lagta hai. Miss hui notification
+        purani-se-nayi kram me aati hain; bahut saari hon to halki
+        der ke saath ek-ek karke, group me baadh nahi aati.
         """
-        import asyncio
-        import time
-
+        failures = 0
         while True:
             started = time.monotonic()
             try:
                 notifications = await self.poll_once()
-                sends = [send(group_id, text, tx_hash)
+                failures = 0
+                sends = [(group_id, text, tx_hash)
                          for group_ids, text, tx_hash in notifications
                          for group_id in group_ids]
-                if sends:
+                if len(sends) > 5:
+                    for group_id, text, tx_hash in sends:
+                        try:
+                            await send(group_id, text, tx_hash)
+                        except Exception:
+                            log.exception(
+                                "notification bhejne me error")
+                        await asyncio.sleep(0.35)
+                elif sends:
                     results = await asyncio.gather(
-                        *sends, return_exceptions=True)
+                        *(send(g, t, h) for g, t, h in sends),
+                        return_exceptions=True)
                     for result in results:
                         if isinstance(result, Exception):
                             log.exception(
                                 "notification bhejne me error",
                                 exc_info=result)
             except RpcError as exc:
-                log.warning("RPC error, agle poll me phir try hoga: %s", exc)
+                failures += 1
+                wait = self._backoff_seconds(poll_seconds, failures)
+                log.warning(
+                    "RPC error (lagatar %s baar), %.0f sec ruk ke phir "
+                    "try hoga, cursor wahi hai isliye kuch miss nahi "
+                    "hoga: %s", failures, wait, exc)
+                await asyncio.sleep(wait)
+                continue
             except asyncio.CancelledError:
                 raise
             except Exception:
