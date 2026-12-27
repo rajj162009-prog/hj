@@ -549,11 +549,29 @@ class Store:
     def _session_key(telegram_id: int) -> str:
         return f"session:{int(telegram_id)}"
 
+    def _get_session_value_locked(self, telegram_id: int) -> Optional[str]:
+        """Session hamesha seedha DB se padho, cache se kabhi nahi.
+
+        27 Dec ko Raj ne bataya session reset ho jata hai. Cache
+        wala rasta iski kamzor kadi tha: restart/redeploy ke baad
+        naya process khaali cache se shuru hota hai, aur agar kisi
+        purane process/instance ke cache me session ka "khaali"
+        (None) pada reh gaya ho to dobara /start purane samay ko
+        naye samay se upar likh deta tha. DB hi asal sach hai;
+        4-6 logo ke bot par ek chhoti query ka bojh na ke barabar
+        hai. Cache sirf DB se padhi value se taaza hota hai, session
+        kabhi cache ke bharose mit-ta ya banta nahi."""
+        key = self._session_key(telegram_id)
+        row = self._execute(
+            "SELECT value FROM state WHERE key = ?", (key,)).fetchone()
+        value = row["value"] if row else None
+        self._state_cache[key] = value
+        return value
+
     def get_session(self, telegram_id: int) -> Optional[int]:
-        """Chalu session ka shuru samay (epoch), ya None."""
+        """Chalu session ka shuru samay (epoch), ya None. DB se fresh."""
         with self._lock:
-            value = self._get_state_locked(
-                self._session_key(telegram_id))
+            value = self._get_session_value_locked(telegram_id)
         if value is None:
             return None
         try:
@@ -564,27 +582,36 @@ class Store:
     def start_session(self, telegram_id: int,
                       now_epoch: Optional[int] = None) -> tuple[int, bool]:
         """Session shuru karo. Pehle se chalu ho to purana samay hi
-        rehta hai (galti se dobara /start dabane par reset nahi).
+        rehta hai — dobara /start dabane par RESET BILKUL NAHI.
+
+        INSERT ... ON CONFLICT DO NOTHING: DB khud purani value
+        bachata hai, chahe cache khaali/purana ho ya do instance
+        ek saath /start dabayein. Phir DB se padh kar wahi samay
+        lautao jo sach me save hai.
         Returns (shuru_samay, naya_bana_ya_nahi)."""
+        started = int(now_epoch if now_epoch is not None
+                      else time.time())
+        key = self._session_key(telegram_id)
         with self._lock:
-            value = self._get_state_locked(
-                self._session_key(telegram_id))
-            if value is not None:
-                try:
-                    return int(value), False
-                except (TypeError, ValueError):
-                    pass  # kharab value — neeche nayi likh do
-            started = int(now_epoch if now_epoch is not None
-                          else time.time())
-            self._set_state_locked(
-                self._session_key(telegram_id), str(started))
+            cur = self._execute(
+                "INSERT INTO state (key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO NOTHING",
+                (key, str(started)),
+            )
+            self._conn.commit()
+            created = cur.rowcount > 0
+            value = self._get_session_value_locked(telegram_id)
+            try:
+                return int(value), created
+            except (TypeError, ValueError):
+                pass  # kharab purani value — neeche nayi likh do
+            self._set_state_locked(key, str(started))
             return started, True
 
     def end_session(self, telegram_id: int) -> Optional[int]:
         """Session band karo; shuru samay lautao, session na ho to None."""
         with self._lock:
-            value = self._get_state_locked(
-                self._session_key(telegram_id))
+            value = self._get_session_value_locked(telegram_id)
             if value is None:
                 return None
             self._execute(
