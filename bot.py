@@ -1,8 +1,10 @@
 """BIEXC group balance bot — Telegram + BSC (BEP20).
 
 Commands:
-  /start             hisaab session shuru karo (samay note ho jata hai)
-  /end               session band karo, aakhri hisaab wahi dikhta hai
+  /start             pure GROUP ka hisaab session shuru karo
+                     (sirf group me; koi bhi dabaye, poore group ka)
+  /end               group session band karo, aakhri hisaab wahi
+                     dikhta hai (sirf group me, koi bhi dabaye)
   /help              saare commands ki list
   /link 0x...        apna BEP20 address connect karo
   /unlink            address hatao
@@ -19,7 +21,7 @@ Commands:
                      tak ka scan (24 ghante par rukta nahi), warna
                      pichhle 24 ghante ka
                      (reply/@username se us bande ka hisaab,
-                      usi ke session ke samay se)
+                      samay group session ka hi lagega)
   /profile           apna profile card photo (pfp, balance, highest tx)
                      (reply/@username se us bande ka card)
 
@@ -196,6 +198,26 @@ def on_cooldown(user_id: int, seconds: float = 2.0) -> bool:
 
 def is_group(update: Update) -> bool:
     return bool(update.effective_chat and update.effective_chat.type in ("group", "supergroup"))
+
+
+def _group_only_text(command: str) -> str:
+    """Hisaab session pure group ka hai — private chat me /start ya
+    /end dabaye to saaf mana, wahan koi session shuru/band nahi."""
+    return (f"⚠️ <b><code>/{command}</code> is for the group only.</b>\n"
+            "<blockquote><b>The hisaab session belongs to the whole "
+            "group, not one person — send</b> "
+            f"<code>/{command}</code> <b>in the group.</b></blockquote>")
+
+
+def _session_starter_name(session: dict) -> str:
+    """Session kisne shuru kiya, escaped naam (@username pehle)."""
+    username = session.get("started_by_username")
+    if username:
+        return "@" + html.escape(str(username).lstrip("@"))
+    name = session.get("started_by_name")
+    if name:
+        return html.escape(str(name))
+    return "a group member"
 
 
 def plain_text(html_text: str) -> str:
@@ -881,8 +903,8 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await reply(update,
                 "👋 <b>Balance Bot is ready!</b>\n"
                 "<blockquote expandable>"
-                "• <code>/start</code> — <b>start your hisaab session (time is noted)</b>\n"
-                "• <code>/end</code> — <b>end the session and see the final hisaab</b>\n"
+                "• <code>/start</code> — <b>start the whole group's hisaab session (group only, anyone can press it)</b>\n"
+                "• <code>/end</code> — <b>end the group session and see everyone's final hisaab (group only)</b>\n"
                 "• <code>/link 0x...</code> — <b>connect your BEP20 address</b>\n"
                 "• <code>/balance</code> — <b>your balance</b>\n"
                 "• <b>Reply</b> to someone's message with <code>/balance</code> — <b>their balance</b>\n"
@@ -891,7 +913,7 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 "• <code>/track 0x...</code> — <b>check any wallet's balance</b>\n"
                 "• <code>/calculate</code> — <b>who sent how much to whom, totals only (Lifetime / Today)</b>\n"
                 "• <code>/history</code> — <b>every transaction, one by one (Today / Lifetime)</b>\n"
-                "• <code>/today</code> — <b>live on-chain hisaab: who owes you, who you owe (session running = fresh from /start until /end, otherwise last 24 hours)</b>\n"
+                "• <code>/today</code> — <b>live on-chain hisaab: who owes you, who you owe (group session running = fresh from /start until /end, otherwise last 24 hours)</b>\n"
                 "• <code>/profile</code> — <b>your profile card photo (pfp, balance, highest transaction)</b>\n"
                 "• <b>Just type an equation</b> like <code>3+5</code> or <code>1500*2.5</code> — <b>I will answer directly, no command needed</b>\n"
                 "• <code>/unlink</code> — <b>remove your address</b>"
@@ -901,27 +923,43 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Hisaab session shuru karo — samay DB me note ho jata hai.
-    Hisaab /start dabane ke usi pal se fresh ginna shuru hota hai,
-    peeche ka kuch nahi judta. Jab tak /end na ho scan 24 ghante
-    par rukta nahi: session 3 din chala to scan theek 3 din ka.
-    /today aur /history-/calculate ka Today isi window se ginte
-    hain. Pehle se session chalu
-    ho to purana samay hi rehta hai, reset nahi hota."""
+    """Pure GROUP ka hisaab session shuru karo — sirf group me.
+
+    Session ek bande ka nahi, poore group ka hai: group me koi bhi
+    /start dabaye to sab ka hisaab usi pal se fresh ginna shuru
+    hota hai, peeche ka kuch nahi judta. Jab tak /end na ho scan
+    24 ghante par rukta nahi: session 3 din chala to scan theek
+    3 din ka. /today aur /history-/calculate ka Today isi group
+    session ke samay se ginte hain, chahe session kisi ne bhi
+    shuru kiya ho. Pehle se session chalu ho to purana samay hi
+    rehta hai, reset nahi hota. Private chat me session shuru
+    nahi hota — saaf group-only wala message aata hai."""
     user = update.effective_user
     store.touch_username(user.id, user.username)
+    if not is_group(update):
+        await reply(update, _group_only_text("start"))
+        return
     now_epoch = int(time.time())
-    started, created = store.start_session(user.id, now_epoch)
+    session, created = store.start_group_session(
+        update.effective_chat.id, user.id,
+        started_by_username=user.username,
+        started_by_name=user.first_name,
+        now_epoch=now_epoch)
+    started = session["started_at"]
+    starter = _session_starter_name(session)
     if created:
-        text = ("▶️ <b>Hisaab session started!</b>\n"
-                f"<blockquote><b>Started {_fmt_ist(started)}</b>\n"
-                "<b>The hisaab counts fresh from this moment, and "
-                "keeps adding until you send</b> <code>/end</code>"
+        text = ("▶️ <b>Group hisaab session started!</b>\n"
+                f"<blockquote><b>Started by {starter} · "
+                f"{_fmt_ist(started)}</b>\n"
+                "<b>The whole group's hisaab counts fresh from this "
+                "moment, and keeps adding until someone sends</b> "
+                "<code>/end</code>"
                 "<b> — even if the session runs for days.</b>"
                 "</blockquote>\n"
                 "<i>Send</i> <code>/today</code> <i>to see the "
                 "hisaab, and</i> <code>/end</code> <i>when it is "
-                "done to see the final report.</i> · <code>/help</code>")
+                "done to see everyone's final report.</i> · "
+                "<code>/help</code>")
         if not store.get_by_id(user.id):
             text += ("\n⚠️ <b>You have not linked an address yet</b> — "
                      "<i>send</i> <code>/link 0xYourBEP20Address</code> "
@@ -929,8 +967,9 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await reply(update, text)
     else:
         await reply(update,
-                    "⏳ <b>Session already running</b>\n"
-                    f"<blockquote><b>Started {_fmt_ist(started)} · "
+                    "⏳ <b>Group session already running</b>\n"
+                    f"<blockquote><b>Started by {starter} · "
+                    f"{_fmt_ist(started)} · "
                     f"running for "
                     f"{_duration_text(now_epoch - started)}</b>\n"
                     "<b>It was not reset</b> — <code>/today</code> "
@@ -1165,28 +1204,30 @@ def _money(amount_wei: int, symbol: str) -> str:
     return f"{html.escape(amount)} {html.escape(symbol)}"
 
 
-def _today_since(viewer_id: Optional[int]) -> tuple[int, Optional[int]]:
-    """'Today' kahan se ginna hai: dekhne wale ka hisaab session
-    chalu ho to /start ke samay se (fresh), warna aaj ki IST aadhi-raat se.
+def _today_since(chat_id: Optional[int]) -> tuple[int, Optional[int]]:
+    """'Today' kahan se ginna hai: is GROUP ka hisaab session chalu
+    ho to /start ke samay se (fresh), chahe session kisi ne bhi
+    shuru kiya ho; warna aaj ki IST aadhi-raat se. Private chat
+    (chat_id None) me koi session nahi lagta.
     Returns (since_epoch, session_start_or_None)."""
-    if viewer_id is not None:
-        session_start = store.get_session(viewer_id)
-        if session_start is not None:
-            return session_start, session_start
+    if chat_id is not None:
+        session = store.get_group_session(chat_id)
+        if session is not None:
+            return session["started_at"], session["started_at"]
     return ist_midnight_epoch(), None
 
 
-def calculate_text(period: str, viewer_id: Optional[int] = None) -> str:
+def calculate_text(period: str, chat_id: Optional[int] = None) -> str:
     """/calculate: sirf total — ek line per (sender → receiver) jodi,
     dono disha alag-alag line (@A → @B aur @B → @A kabhi jodte nahi),
     token alag-alag, aakhir me har token ka grand total. Sirf tracker
     ki dekhi hui (DB me saved) transactions ginti me aati hain.
-    Today: button dabane wale ka session chalu ho to /start ke samay
-    se, warna aaj ki IST aadhi-raat se.
+    Today: group session chalu ho to /start ke samay se, warna aaj
+    ki IST aadhi-raat se.
     Design: poori list quote block me, har line bold; lambi list
     expandable quote me taaki group me bheed na lage."""
     if period == "today":
-        since, session_start = _today_since(viewer_id)
+        since, session_start = _today_since(chat_id)
     else:
         since, session_start = None, None
     rows = store.transfer_totals(since)
@@ -1227,15 +1268,15 @@ def calculate_text(period: str, viewer_id: Optional[int] = None) -> str:
 
 
 def history_text(period: str, page: int,
-                 viewer_id: Optional[int] = None) -> tuple[str, InlineKeyboardMarkup]:
+                 chat_id: Optional[int] = None) -> tuple[str, InlineKeyboardMarkup]:
     """/history: detailed list — har transaction 1-1 alag line, total
     jod ke nahi, sabse nayi upar:
     • @abc sent 50 USDT to @def · 26 Dec, 9:41 PM
-    Today: button dabane wale ka session chalu ho to /start ke samay
-    se, warna aaj ki IST aadhi-raat se. Lifetime waisa ka waisa.
+    Today: group session chalu ho to /start ke samay se, warna aaj
+    ki IST aadhi-raat se. Lifetime waisa ka waisa.
     Design: list expandable quote me, har line bold, time italic."""
     if period == "today":
-        since, session_start = _today_since(viewer_id)
+        since, session_start = _today_since(chat_id)
     else:
         since, session_start = None, None
     # Page + count ek query me; page hadd se bahar ho to aakhri page
@@ -1289,8 +1330,8 @@ async def cmd_history(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
 # ------------------------------------------------------------------- today
 # /today = NET hisaab, seedha blockchain se live detect karke — bot
-# ke saved DB data se nahi. Window: us bande ka hisaab session chalu
-# ho (/start kiya ho, /end nahi) to /start ke usi pal se fresh
+# ke saved DB data se nahi. Window: GROUP ka hisaab session chalu
+# ho (kisi ne /start kiya ho, /end nahi) to /start ke usi pal se fresh
 # ab tak ka poora scan — session 3 din chala to theek 3 din ka
 # scan, 24 ghante par rukta nahi; session na ho to
 # pichhle 24 ghante (rolling). /end par wahi hisaab aakhri report
@@ -1528,11 +1569,12 @@ async def _send_live_settlement(update: Update, row: dict,
 async def cmd_today(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Net hisaab, command ke samay blockchain se live detect karke.
     Bot ka saved data isme bilkul nahi padhta; DB se sirf ye pata
-    chalta hai kaun-kaun linked dost hai aur kiska session kab se
-    chalu hai. Window usi bande ke session se ginna hai jiska hisaab
-    dekha ja raha hai: session chalu ho to /start se 24 ghante
-    pehle se ab tak (session jitna lamba, scan utna lamba), warna
-    pichhle 24 ghante."""
+    chalta hai kaun-kaun linked dost hai aur group session kab se
+    chalu hai. Window GROUP session se ginna hai, chahe hisaab
+    kisi ka bhi dekha ja raha ho aur session kisi ne bhi shuru
+    kiya ho: session chalu ho to /start ke fresh samay se ab tak
+    (session jitna lamba, scan utna lamba), warna pichhle
+    24 ghante. Private chat me session nahi lagta, 24 ghante wala."""
     user = update.effective_user
     store.touch_username(user.id, user.username)
     if on_cooldown(user.id):
@@ -1550,9 +1592,12 @@ async def cmd_today(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                             "to a member with <code>/today</code>, or "
                             "<code>/today @username</code>.</blockquote>")
         return
-    # Session wallet ke malik ka lagega, command bhejne wale ka nahi
-    # (direct address diye par bhi).
-    session_start = store.get_session(linked["telegram_id"])
+    # Session pure group ka lagega — jis group me command diya,
+    # usi ka; hisaab kisi ka bhi dekho, samay wahi. Private me
+    # koi session nahi, aam 24 ghante wala hisaab.
+    session = (store.get_group_session(update.effective_chat.id)
+               if is_group(update) else None)
+    session_start = session["started_at"] if session else None
     since_epoch = session_start if session_start is not None \
         else int(time.time()) - TODAY_WINDOW_SECONDS
     await _send_live_settlement(update, row, since_epoch,
@@ -1560,32 +1605,39 @@ async def cmd_today(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def cmd_end(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Hisaab session band karo: SAB linked dosto ka net profit/loss
-    dikhao — har dost ke wallet ka live on-chain scan parallel
-    chal ke, session window (/start ke fresh samay se ab tak)
-    ka. Report pahunch jaye tabhi session saaf hota hai; scan fail
-    ho to session chalu rehta hai taaki /end dobara try ho sake —
-    aadha hisaab kabhi nahi dikhta."""
+    """Pure GROUP ka hisaab session band karo — sirf group me,
+    koi bhi dabaye: SAB linked dosto ka net profit/loss dikhao —
+    har dost ke wallet ka live on-chain scan parallel chal ke,
+    group session window (/start ke fresh samay se ab tak) ka.
+    Report pahunch jaye tabhi session saaf hota hai; scan fail ho
+    to session chalu rehta hai taaki /end dobara try ho sake —
+    aadha hisaab kabhi nahi dikhta. Private chat me saaf
+    group-only wala message, session band nahi hota."""
     user = update.effective_user
     store.touch_username(user.id, user.username)
+    if not is_group(update):
+        await reply(update, _group_only_text("end"))
+        return
     if on_cooldown(user.id):
         await reply(update, "⏳ <b>Please wait a few seconds and try again</b> — "
                             "<i>checking the blockchain takes a moment.</i>")
         return
-    session_start = store.get_session(user.id)
-    if session_start is None:
+    session = store.get_group_session(update.effective_chat.id)
+    if session is None:
         await reply(update,
-                    "<b>No hisaab session is running.</b>\n"
-                    "<blockquote>Send <code>/start</code> to begin one — "
-                    "the hisaab counts fresh from that moment "
-                    "until you send <code>/end</code>."
+                    "<b>No group hisaab session is running.</b>\n"
+                    "<blockquote>Send <code>/start</code> in the "
+                    "group to begin one — the whole group's hisaab "
+                    "counts fresh from that moment until someone "
+                    "sends <code>/end</code>."
                     "</blockquote>")
         return
+    session_start = session["started_at"]
     users = store.all_users()
     if not users:
         await reply(update,
                     "<b>No linked wallets yet.</b>\n"
-                    "<blockquote>Your session is still running. Link "
+                    "<blockquote>The group session is still running. Link "
                     "addresses with <code>/link 0x...</code> first, "
                     "then <code>/end</code> again.</blockquote>")
         return
@@ -1612,7 +1664,7 @@ async def cmd_end(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await edit_or_reply(
             update, placeholder,
             "⚠️ <b>Couldn't check the blockchain right now.</b>\n"
-            "<i>Your session is still running — please try "
+            "<i>The group session is still running — please try "
             "<code>/end</code> again in a minute.</i>")
         return
     transfers_by_address = {u["address"]: transfers
@@ -1621,7 +1673,7 @@ async def cmd_end(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         update, placeholder,
         final_report_text(users, transfers_by_address, since_epoch,
                           session_start, now_epoch=int(time.time())))
-    store.end_session(user.id)
+    store.end_group_session(update.effective_chat.id)
 
 
 # ------------------------------------------------------------------ profile
@@ -1864,15 +1916,21 @@ async def on_calculate_button(update: Update, context: ContextTypes.DEFAULT_TYPE
             page = max(0, int(parts[2]))
         except ValueError:
             page = 0
-        # Today ka window button dabane wale ke session se ginna hai.
-        viewer_id = query.from_user.id if getattr(query, "from_user", None) else None
-        text, keyboard = history_text(parts[1], page, viewer_id=viewer_id)
+        # Today ka window GROUP session se ginna hai — message jis
+        # group me hai usi ka, button koi bhi dabaye. Private me
+        # session nahi lagta.
+        chat = getattr(getattr(query, "message", None), "chat", None)
+        chat_id = (chat.id if chat is not None
+                   and chat.type in ("group", "supergroup") else None)
+        text, keyboard = history_text(parts[1], page, chat_id=chat_id)
         await _edit_menu(query, text, keyboard)
         return
     if len(parts) == 2 and parts[0] == "calc" \
             and parts[1] in ("lifetime", "today"):
-        viewer_id = query.from_user.id if getattr(query, "from_user", None) else None
-        await _edit_menu(query, calculate_text(parts[1], viewer_id=viewer_id),
+        chat = getattr(getattr(query, "message", None), "chat", None)
+        chat_id = (chat.id if chat is not None
+                   and chat.type in ("group", "supergroup") else None)
+        await _edit_menu(query, calculate_text(parts[1], chat_id=chat_id),
                          calculate_keyboard(active=parts[1]))
         return
     if parts == ["hist", "menu"] or (parts and parts[0] == "hist"):
