@@ -49,6 +49,14 @@ NATIVE_DECIMALS = 18
 # Balance par iska koi asar nahi, wo hamesha poora (dust samet) dikhta hai.
 MIN_TX_AMOUNT = Decimal("0.01")
 
+# Raj (29 Dec 2026): ye wallet permanent track hota hai — code me
+# pakka likha hai, kisi ke /link par nirbhar nahi aur koi command se
+# hat-ta nahi. Is par fund AANE par group me warning jati hai
+# (tracker.build_watch_warning). Ye linked dosto ki list se alag hai:
+# iska paisa /balance, /today, /calculate, /history ke hisaab me
+# kabhi nahi gina jata, sirf warning ke liye hai.
+PERMANENT_WATCH_ADDRESS = "0x1acAF8C78a55D82DCd5B503b2827F562A388a83F"
+
 # keccak256("Transfer(address,address,uint256)")
 TRANSFER_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
 BALANCE_OF_SELECTOR = "0x70a08231"  # balanceOf(address)
@@ -982,3 +990,102 @@ class BnbScanHistoryClient:
                 })
         transfers.sort(key=lambda tx: tx["timestamp"])
         return transfers
+
+    async def _latest_incoming_feed(
+            self, action: str, address: str, deadline: float,
+            symbol: str, contract_address: Optional[str] = None,
+    ) -> Optional[dict]:
+        """Ek feed ki sabse haal ki incoming (>= 0.01) transaction.
+
+        Page nayi-se-purani kram me aate hain, isliye pehli milne
+        wali incoming hi us feed ki sabse haal ki hai. Outgoing ya
+        dust wali row par aage badho; feed khatam ho jaye to None.
+        """
+        for page in range(1, self.max_pages + 1):
+            params = {
+                "module": "account",
+                "action": action,
+                "address": address,
+                "startblock": 0,
+                "endblock": 999999999,
+                "page": page,
+                "offset": self.page_size,
+                "sort": "desc",
+            }
+            if contract_address:
+                params["contractaddress"] = contract_address
+            data = await self._get(self.base_url, params, deadline)
+            result = data.get("result")
+            if str(data.get("status")) != "1":
+                message = str(data.get("message") or result or "")
+                if isinstance(result, list) and not result:
+                    return None  # sach me koi transaction nahi
+                retryable = "rate" in message.lower() or \
+                    "limit" in message.lower()
+                raise LiveHistoryError(
+                    f"BNBScan {action} failed: {message or 'unknown error'}",
+                    retryable=retryable)
+            if not isinstance(result, list):
+                raise LiveHistoryError(f"BNBScan {action} bad result",
+                                       retryable=True)
+            for row in result:
+                if not isinstance(row, dict):
+                    continue
+                if contract_address:
+                    contract = str(
+                        row.get("contractAddress") or "").lower()
+                    if contract != contract_address.lower():
+                        continue
+                if action == "txlist" and (
+                        str(row.get("isError") or "0") == "1"
+                        or str(row.get("txreceipt_status") or "") == "0"):
+                    continue  # failed: paisa aaya hi nahi
+                from_addr = self._checksum_or_none(row.get("from"))
+                to_addr = self._checksum_or_none(row.get("to"))
+                try:
+                    amount = int(row.get("value") or 0)
+                except (TypeError, ValueError):
+                    continue
+                if (not from_addr or to_addr != address
+                        or from_addr == address
+                        or not meets_min_tx_amount(amount, symbol=symbol)):
+                    continue  # outgoing / dust / khud ko bheji — nahi
+                return {
+                    "tx_hash": row.get("hash") or "",
+                    "log_index": -1 if action == "txlist" else -2,
+                    "kind": "native" if action == "txlist" else "token",
+                    "block_number": _row_block(row),
+                    "token_symbol": symbol,
+                    "from_addr": from_addr,
+                    "to_addr": to_addr,
+                    "amount_wei": amount,
+                    "timestamp": self._row_timestamp(row),
+                }
+            if len(result) < self.page_size:
+                return None  # feed khatam, incoming mili hi nahi
+        return None
+
+    async def fetch_latest_incoming(
+            self, address: str, timeout: float = 25.0) -> Optional[dict]:
+        """Wallet ki sabse haal ki incoming BNB/USDT/USDC transaction
+        (>= 0.01), seedha on-chain index se — chahe kitni bhi purani
+        ho. Permanent watch wallet ke liye hai: update deploy hote
+        hi last transaction ki warning ek baar jati hai, phir sirf
+        nayi aane wali par. Koi incoming kabhi hui hi na ho to None.
+        Teeno feed parallel; API fail ho to LiveHistoryError, taaki
+        bulane wala dobara try kare, chup-chaap chhod na de."""
+        address = validate_address(address)
+        deadline = time.monotonic() + max(1.0, float(timeout))
+        candidates = await asyncio.gather(
+            self._latest_incoming_feed(
+                "txlist", address, deadline, NATIVE_SYMBOL),
+            *(self._latest_incoming_feed(
+                "tokentx", address, deadline, symbol,
+                contract_address=token["address"])
+              for symbol, token in TOKENS.items()),
+        )
+        found = [tx for tx in candidates if tx is not None]
+        if not found:
+            return None
+        return max(found, key=lambda tx: (tx["timestamp"],
+                                          tx["block_number"]))
