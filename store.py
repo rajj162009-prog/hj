@@ -18,7 +18,7 @@ import threading
 import time
 from typing import Callable, Optional
 
-from bsc import meets_min_tx_amount
+from bsc import PERMANENT_WATCH_ADDRESS, meets_min_tx_amount
 
 _SQLITE_SCHEMA = [
     """
@@ -54,6 +54,17 @@ _SQLITE_SCHEMA = [
     CREATE TABLE IF NOT EXISTS state (
         key   TEXT PRIMARY KEY,
         value TEXT NOT NULL
+    )
+    """,
+    # Permanent watch wallet ki warning ka nishan: kaunsi transaction
+    # ki warning group me ja chuki hai. tx_key hash+token+dono
+    # address+amount hai, isliye ek hi transfer chahe block-scan,
+    # log, backfill ya deploy-wali last-transaction check se aaye,
+    # warning ek hi baar jati hai — redeploy par dohri kabhi nahi.
+    """
+    CREATE TABLE IF NOT EXISTS watch_warnings (
+        tx_key    TEXT PRIMARY KEY,
+        warned_at INTEGER NOT NULL
     )
     """,
 ]
@@ -92,6 +103,12 @@ _POSTGRES_SCHEMA = [
     CREATE TABLE IF NOT EXISTS state (
         key   TEXT PRIMARY KEY,
         value TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS watch_warnings (
+        tx_key    TEXT PRIMARY KEY,
+        warned_at BIGINT NOT NULL
     )
     """,
 ]
@@ -351,7 +368,17 @@ class Store:
         hoti. Filter dikhate waqt lagta hai, isliye DB me pehle se saved
         purani chhoti transactions bhi list/total me nahi aati. Nayi
         chhoti transaction DB me save rehti hai (dedupe aur baad me
-        threshold badle to kaam aayegi), bas dikhti nahi."""
+        threshold badle to kaam aayegi), bas dikhti nahi.
+        Permanent watch wallet wali transaction bhi kabhi show nahi
+        hoti: wo sirf warning ke liye hai, /history, /calculate aur
+        profile stats ke hisaab me uska paisa nahi gina jata (purana
+        record pada ho tab bhi nahi)."""
+        try:
+            parties = (row["from_addr"], row["to_addr"])
+        except (KeyError, IndexError):
+            parties = ()  # halki query me address aaya hi nahi
+        if PERMANENT_WATCH_ADDRESS in parties:
+            return False
         return meets_min_tx_amount(int(row["amount_wei"]),
                                    symbol=row["token_symbol"])
 
@@ -501,6 +528,31 @@ class Store:
                 highest = tx
         return {"tx_count": len(visible), "volume_by_token": volume,
                 "highest": highest}
+
+    # ------------------------------------------------- permanent watch
+
+    @staticmethod
+    def _watch_tx_key(tx: dict) -> str:
+        return "|".join([
+            str(tx["tx_hash"]).lower(), str(tx["token_symbol"]),
+            str(tx["from_addr"]).lower(), str(tx["to_addr"]).lower(),
+            str(tx["amount_wei"]),
+        ])
+
+    def claim_watch_warning(self, tx: dict) -> bool:
+        """Permanent watch wallet ki is transaction ki warning ka
+        nishan DB me lagao. True matlab warning pehli baar ja rahi
+        hai; False matlab pehle ja chuki hai, dohri mat bhejo.
+        INSERT ... ON CONFLICT DO NOTHING: DB khud purana nishan
+        bachata hai, chahe redeploy ho ya do raste ek saath aayein."""
+        with self._lock:
+            cur = self._execute(
+                "INSERT INTO watch_warnings (tx_key, warned_at) "
+                "VALUES (?, ?) ON CONFLICT(tx_key) DO NOTHING",
+                (self._watch_tx_key(tx), int(time.time())),
+            )
+            self._conn.commit()
+            return cur.rowcount > 0
 
     # ---------------------------------------------------------------- state
 
