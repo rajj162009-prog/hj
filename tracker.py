@@ -6,6 +6,11 @@ Watches every linked address:
 
 A transfer between two linked addresses is announced with both usernames,
 e.g. "@abc sent 50 USDT to @def".
+
+Saath me ek permanent watch wallet bhi track hota hai
+(bsc.PERMANENT_WATCH_ADDRESS, code me pakka): us par fund AANE par
+group me warning jati hai. Wo linked list se alag hai — uska paisa
+kisi hisaab me nahi gina jata, aur outgoing par kuch nahi jata.
 """
 from __future__ import annotations
 
@@ -18,6 +23,7 @@ from typing import Optional
 from bsc import (
     NATIVE_DECIMALS,
     NATIVE_SYMBOL,
+    PERMANENT_WATCH_ADDRESS,
     TOKENS,
     BscRpc,
     RpcError,
@@ -50,6 +56,13 @@ BACKFILL_TAIL_BLOCKS = 60
 # par bojh chaar guna ho gaya tha (27 Dec rate-limit), isliye logs
 # ab jama karke itni der me ek baar aate hain.
 LOGS_INTERVAL_SECONDS = 20.0
+# Permanent watch wallet (bsc.PERMANENT_WATCH_ADDRESS): update deploy
+# hote hi uski LAST incoming transaction ki warning ek baar group me
+# jati hai, phir sirf nayi aane wali par. Ye state key us ek-baar
+# wali check ka nishan hai — DB me rehta hai, isliye redeploy par
+# wahi purani warning dobara nahi jati.
+WATCH_INITIALIZED_KEY = \
+    "permanent_watch_initialized:" + PERMANENT_WATCH_ADDRESS.lower()
 
 
 def display_name(user: Optional[dict], address: str) -> str:
@@ -88,6 +101,23 @@ def build_notification(tx: dict, users_by_address: dict[str, dict]) -> str:
     money = f"{html.escape(amount)} {html.escape(tx['token_symbol'])}"
     # Raj (27 Dec): poori ek line bold, group me turant dikhe.
     return f"<b>{party_name(sender)} sent {money} to {party_name(receiver)}</b>"
+
+
+def build_watch_warning(tx: dict) -> str:
+    """Permanent watch wallet par fund aane ki warning (HTML).
+
+    Raj ki di hui line, amount badal ke, warning emoji ke saath:
+      ⚠️ rusty bhadwe ne stake me 10$ dale ⚠️
+    USDT/USDC par $ wala roop, BNB aaye to amount ke saath BNB.
+    Amount 2 decimal tak (format_amount kaat ke deta hai)."""
+    decimals = NATIVE_DECIMALS if tx["kind"] == "native" \
+        else TOKENS[tx["token_symbol"]]["decimals"]
+    amount = html.escape(format_amount(int(tx["amount_wei"]), decimals))
+    if tx["token_symbol"] == NATIVE_SYMBOL:
+        money = f"{amount} BNB"
+    else:
+        money = f"{amount}$"
+    return f"⚠️ <b>rusty bhadwe ne stake me {money} dale</b> ⚠️"
 
 
 def native_transfers(block: dict, linked: set[str]) -> list[dict]:
@@ -216,6 +246,19 @@ class Tracker:
         self.backfill_gap_blocks = backfill_gap_blocks
         self._last_logs_at = 0.0
         self._pending_logs_from: Optional[int] = None
+        # Deploy-wali last-transaction warning ki koshish kab dobara
+        # ho: BNBScan fail ho to har poll (3 sec) par phir mangne se
+        # 503 aur gehra hoga, isliye fail par ek minute rukte hain.
+        self._watch_init_next_at = 0.0
+
+    def _watch_group_ids(self, users) -> list[int]:
+        """Warning kis group me jaye: wahi group jahan baaki
+        transaction notification jati hain — linked dosto ke group,
+        warna GROUP_ID wala default group."""
+        group_ids = {u["group_id"] for u in users if u.get("group_id")}
+        if not group_ids and self.default_group_id:
+            group_ids.add(self.default_group_id)
+        return sorted(group_ids)
 
     def _notifications(self, found: list[dict],
                        users_by_address: dict) -> list[tuple[list[int], str, str]]:
@@ -226,6 +269,26 @@ class Tracker:
         notifications: list[tuple[list[int], str, str]] = []
         for tx in sorted(found, key=lambda t: (t["block_number"],
                                                t["log_index"])):
+            if PERMANENT_WATCH_ADDRESS in (tx["from_addr"],
+                                           tx["to_addr"]):
+                # Permanent watch wallet: hisaab me kabhi nahi gina
+                # jata, isliye observed_txs me dala hi nahi jata.
+                # Sirf fund AANE par warning, outgoing/dust par chup.
+                # Nishan DB me hai (claim_watch_warning), isliye
+                # dohri warning kabhi nahi — chahe wahi transfer
+                # block-scan, log, backfill ya deploy-wali
+                # last-transaction check se aaye.
+                if (tx["to_addr"] == PERMANENT_WATCH_ADDRESS
+                        and tx["from_addr"] != PERMANENT_WATCH_ADDRESS
+                        and meets_min_tx_amount(
+                            tx["amount_wei"], symbol=tx["token_symbol"])):
+                    group_ids = self._watch_group_ids(
+                        users_by_address.values())
+                    if group_ids and self.store.claim_watch_warning(tx):
+                        notifications.append(
+                            (group_ids, build_watch_warning(tx),
+                             tx["tx_hash"]))
+                continue
             if self.store.has_observed(tx):
                 continue  # pehle bhej di gayi hai, dohri nahi
             if not self.store.insert_observed(tx):
@@ -274,15 +337,22 @@ class Tracker:
         found: dict[tuple, dict] = {}
         try:
             # Ek-ek karke, halki der ke saath: 6 dosto ke 18 feed ek
-            # saath mangne par BNBScan 503 deta hai.
-            for user in users:
+            # saath mangne par BNBScan 503 deta hai. Permanent watch
+            # wallet bhi isi list me hai taaki band rehne ke dauran
+            # aaya fund bhi warning ke saath backfill ho jaye.
+            addresses = [u["address"] for u in users]
+            if PERMANENT_WATCH_ADDRESS not in addresses:
+                addresses.append(PERMANENT_WATCH_ADDRESS)
+            for address in addresses:
                 transfers = await self.history.fetch_transfers(
-                    user["address"], since_epoch, timeout=45.0)
+                    address, since_epoch, timeout=45.0)
                 for tx in transfers:
                     if not (start <= tx.get("block_number", 0) <= end):
                         continue
                     if (tx["from_addr"] not in users_by_address
-                            and tx["to_addr"] not in users_by_address):
+                            and tx["to_addr"] not in users_by_address
+                            and PERMANENT_WATCH_ADDRESS not in
+                            (tx["from_addr"], tx["to_addr"])):
                         continue
                     key = (tx["tx_hash"], tx["token_symbol"],
                            tx["from_addr"], tx["to_addr"],
@@ -306,7 +376,62 @@ class Tracker:
                  start, end, len(notifications))
         return notifications
 
+    async def _initial_watch_warning(self) -> list:
+        """Update deploy hote hi permanent watch wallet ki LAST
+        incoming transaction ki warning ek baar group me bhejo.
+
+        Nishan DB me hai (WATCH_INITIALIZED_KEY + claim_watch_warning),
+        isliye redeploy dobara ho to wahi purani warning phir se
+        nahi jati. BNBScan fail ho to nishan nahi lagta aur ek
+        minute ruk ke dobara koshish hoti hai — warning miss nahi
+        hoti, server par baadh bhi nahi aati. Group hi pata na ho
+        to bhi nishan nahi lagta; group milte hi warning jayegi."""
+        if self.history is None or not hasattr(
+                self.history, "fetch_latest_incoming"):
+            return []
+        if self.store.get_state(WATCH_INITIALIZED_KEY):
+            return []
+        if time.monotonic() < self._watch_init_next_at:
+            return []
+        group_ids = self._watch_group_ids(self.store.all_users())
+        if not group_ids:
+            return []
+        try:
+            tx = await self.history.fetch_latest_incoming(
+                PERMANENT_WATCH_ADDRESS, timeout=25.0)
+        except Exception as exc:
+            self._watch_init_next_at = time.monotonic() + 60.0
+            log.warning(
+                "Permanent watch ki last transaction nahi mili (%s), "
+                "ek minute ruk ke phir koshish hogi: %s",
+                type(exc).__name__, exc)
+            return []
+        # Check ho gaya: nishan pakka lagao, chahe warning gayi ho,
+        # pehle ja chuki ho, ya incoming kabhi hui hi na ho.
+        self.store.set_state(
+            WATCH_INITIALIZED_KEY,
+            tx["tx_hash"] if tx else "none", commit=True)
+        if tx is None or not self.store.claim_watch_warning(tx):
+            return []
+        log.info("Permanent watch: last transaction ki warning "
+                 "group me ja rahi hai (%s %s).",
+                 tx["amount_wei"], tx["token_symbol"])
+        return [(group_ids, build_watch_warning(tx), tx["tx_hash"])]
+
     async def poll_once(self) -> list[tuple[list[int], str, str]]:
+        """Ek poll: naye block ki notification + (sirf pehle deploy
+        par) permanent watch wallet ki last transaction ki warning.
+
+        Aam poll pehle chalta hai: usi dauran aayi nayi incoming
+        transaction ki warning wahi se claim ho jati hai, isliye
+        last-transaction check use dobara nahi bhejti. Aam poll
+        fail ho to warning ki koshish hi nahi hoti, agle poll me
+        phir hogi — kuch miss nahi hota."""
+        notifications = await self._poll_once()
+        notifications.extend(await self._initial_watch_warning())
+        return notifications
+
+    async def _poll_once(self) -> list[tuple[list[int], str, str]]:
         """Process new blocks once.
 
         Returns [(group_ids, message_html, tx_hash), ...] for the bot to
@@ -315,12 +440,8 @@ class Tracker:
         restart never re-announces an old transaction.
         """
         users = self.store.all_users()
-        if not users:
-            # Still advance the cursor so we do not replay ancient history
-            # when the first user links later.
-            latest = await self.rpc.block_number(timeout=3.0)
-            self.store.set_state(LAST_BLOCK_KEY, str(latest), commit=False)
-            return []
+        # Koi linked dost na ho tab bhi permanent watch wallet track
+        # hota rehta hai — wo kisi ke /link par nirbhar nahi hai.
 
         # timeout 3 sec, endpoint ki koi hadd nahi: mare endpoint
         # cooldown me side rehte hain, baaki list se jawab aata hai.
@@ -347,7 +468,10 @@ class Tracker:
         end = min(target, start + MAX_BLOCKS_PER_POLL - 1)
 
         users_by_address = {u["address"]: u for u in users}
-        linked = set(users_by_address)
+        # Scan linked dosto ke saath permanent watch wallet ka bhi:
+        # ek address aur judne se RPC bojh na ke barabar badhta hai
+        # (wahi block, wahi log call, bas topic filter me ek aur).
+        linked = set(users_by_address) | {PERMANENT_WATCH_ADDRESS}
         found: list[dict] = []
 
         # Native BNB: full blocks, halka parallel. Semaphore 4 hai,
