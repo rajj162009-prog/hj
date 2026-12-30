@@ -260,7 +260,15 @@ def _is_parse_error(exc: Exception) -> bool:
     return "parse" in msg or "entities" in msg
 
 
-async def reply(update: Update, text: str, keyboard=None):
+async def reply(update: Update, text: str, keyboard=None,
+                plain: bool = False):
+    # plain=True: saada text, koi parse_mode nahi — AI jawab aam
+    # user ke message jaisa jaye (Raj, 31 Dec: bold/emoji/quote
+    # nahi). Baaki sab command pehle jaise HTML design me.
+    if plain:
+        return await update.effective_message.reply_text(
+            text, reply_markup=keyboard,
+            disable_web_page_preview=True)
     try:
         return await update.effective_message.reply_text(
             text, parse_mode=ParseMode.HTML, reply_markup=keyboard,
@@ -276,14 +284,22 @@ async def reply(update: Update, text: str, keyboard=None):
             disable_web_page_preview=True)
 
 
-async def edit_or_reply(update: Update, message, text: str, keyboard=None) -> None:
+async def edit_or_reply(update: Update, message, text: str,
+                        keyboard=None, plain: bool = False) -> None:
     """Placeholder message ko final jawab se edit karo; edit fail ho to
-    naya message bhej do — user ko jawab har haal me mile."""
+    naya message bhej do — user ko jawab har haal me mile.
+    plain=True par edit bhi saada text me hota hai (AI jawab)."""
     if message is not None:
         try:
-            await message.edit_text(
-                text, parse_mode=ParseMode.HTML, reply_markup=keyboard,
-                disable_web_page_preview=True)
+            if plain:
+                await message.edit_text(
+                    text, reply_markup=keyboard,
+                    disable_web_page_preview=True)
+            else:
+                await message.edit_text(
+                    text, parse_mode=ParseMode.HTML,
+                    reply_markup=keyboard,
+                    disable_web_page_preview=True)
             return
         except BadRequest as exc:
             if _is_parse_error(exc):
@@ -305,10 +321,11 @@ async def edit_or_reply(update: Update, message, text: str, keyboard=None) -> No
             if "not modified" in str(exc).lower():
                 return
             log.warning("placeholder edit fail, naya message bhej raha hu: %s", exc)
-    await reply(update, text, keyboard=keyboard)
+    await reply(update, text, keyboard=keyboard, plain=plain)
 
 
-async def _placeholder_while(update: Update, text: str, coro):
+async def _placeholder_while(update: Update, text: str, coro,
+                             plain: bool = False):
     """Placeholder bhejte-bhejte asli kaam bhi chala do.
 
     Pehle placeholder ka Telegram round-trip khatam hota tha, phir
@@ -319,7 +336,7 @@ async def _placeholder_while(update: Update, text: str, coro):
     error se edit kar sake."""
     task = asyncio.ensure_future(coro)
     try:
-        placeholder = await reply(update, text)
+        placeholder = await reply(update, text, plain=plain)
     except BaseException:
         task.cancel()
         raise
@@ -763,7 +780,7 @@ async def on_plain_message(update: Update,
     _ai_mode_pending[chat_id] = pending + 1
     lock = _ai_mode_locks.setdefault(chat_id, asyncio.Lock())
     try:
-        placeholder = await reply(update, "🤖 <b>Thinking…</b>")
+        placeholder = await reply(update, "Thinking…", plain=True)
         async with lock:
             if store.get_ai_mode(chat_id) is None:
                 # Line me lage-lage /close ho gaya — jawab mat do,
@@ -1926,6 +1943,10 @@ async def cmd_cross(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 # kheenchna, halki doston-wali gali jab mahaul waisa ho; hadd ye
 # ki jaati/dharm/ling par gali, dhamki ya asli bande ko neecha
 # dikhane wali bakwas kabhi nahi, aur number hamesha data se sahi.
+# Raj (31 Dec): AI jawab ka dikhawa aam user jaisa saada text ho —
+# bold nahi, emoji nahi, "AI" naam nahi, quote block nahi. Ye
+# badlaav sirf AI jawab ke liye hai; baaki command ka bold/quote
+# design waisa hi rehta hai.
 #
 # AI ka rasta free wala hai, key Raj ko lagani hogi — Render
 # Environment me GEMINI_API_KEY (Google AI Studio, aistudio.google.com
@@ -1974,7 +1995,10 @@ _AI_SYSTEM_PROMPT = (
     "- Keep the answer short and chat-like (about 150 words at "
     "most, unless a short list is needed). No long lecture. Plain "
     "lines or simple bullets only — no markdown headings, no "
-    "tables, no bold markers.\n"
+    "tables, no bold markers. Write plain text only like a normal "
+    "user typing in the group: no emoji at all, no markdown, and "
+    "never start with a label like 'AI:' — just say the thing "
+    "directly, like a dost messaging.\n"
     "- Hadd (limits) even in mazaak: never abuse anyone over caste, "
     "religion, gender or community; no threats; no genuinely "
     "humiliating or hateful abuse aimed at a real person. The "
@@ -2350,12 +2374,41 @@ async def _ai_answer(question: str) -> str:
 
 
 def _clean_ai_answer(answer: str) -> str:
-    """AI ke jawab ko Telegram ke liye saaf karo: markdown ke
-    nishan hatao, lambai hadd me rakho."""
+    """AI ke jawab ko saada text banao (Raj, 31 Dec): aam user ke
+    message jaisa — markdown ke nishan (**bold**, # heading,
+    `code`, link, quote) hatao, emoji hatao, shuru ka "AI:"
+    type naam hatao, lambai hadd me rakho. Number aur baat
+    bilkul na badle."""
     text = answer.strip()
     text = re.sub(r"```[a-zA-Z]*\n?", "", text)
+    # Markdown link [text](url) -> sirf text, url alag se na dikhe
+    # to bhi baat puri rahe isliye text ke saath url jod do jab
+    # text url se alag ho.
+    text = re.sub(r"\[([^\]]+)\]\((https?://[^)\s]+)\)",
+                  lambda m: m.group(1) if m.group(1) in m.group(2)
+                  else f"{m.group(1)} ({m.group(2)})", text)
     text = text.replace("**", "").replace("__", "")
+    text = re.sub(r"~~(.+?)~~", r"\1", text, flags=re.DOTALL)
+    text = re.sub(r"(?<!\w)\*([^*\n]+)\*(?!\w)", r"\1", text)
+    text = text.replace("`", "")
     text = re.sub(r"^#{1,6}\s+", "", text, flags=re.MULTILINE)
+    text = re.sub(r"^>\s?", "", text, flags=re.MULTILINE)
+    # Model kabhi HTML tag de de to wo bhi saada ho jaye; aam
+    # <bhai> type shabd tag nahi hai, wo waisa hi rahe.
+    text = re.sub(r"</?(?:b|i|u|s|code|pre|blockquote|strong|em)>",
+                  "", text, flags=re.IGNORECASE)
+    # Emoji hatao — jawab me koi emoji nahi (Raj ki shart).
+    text = re.sub(
+        "[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F\u200D]", "",
+        text)
+    # Shuru ka "AI:" / "AI —" naam hatao, jawab seedha baat se
+    # shuru ho jaise dost bol raha ho. Uske baad heading ka
+    # nishan bacha ho ("AI: # Sun bhai") to wo bhi hatao.
+    text = re.sub(r"^\s*AI\s*[:\-—]\s*", "", text,
+                  flags=re.IGNORECASE)
+    text = re.sub(r"^#{1,6}\s+", "", text, flags=re.MULTILINE)
+    text = re.sub(r"[ \t]{2,}", " ", text)
+    text = re.sub(r"[ \t]+\n", "\n", text)
     text = re.sub(r"\n{3,}", "\n\n", text).strip()
     if len(text) > AI_MAX_ANSWER_CHARS:
         text = text[:AI_MAX_ANSWER_CHARS].rstrip() + "…"
@@ -2403,9 +2456,10 @@ async def _ai_reply_to(update: Update, question: str,
     bhejta hai. Fail par saaf error, chuppi kabhi nahi."""
     if placeholder is None:
         placeholder, answer = await _placeholder_while(
-            update, "🤖 <b>Thinking…</b>",
+            update, "Thinking…",
             asyncio.wait_for(_ai_answer(question),
-                             timeout=AI_TOTAL_TIMEOUT + 10))
+                             timeout=AI_TOTAL_TIMEOUT + 10),
+            plain=True)
     else:
         try:
             answer = await asyncio.wait_for(
@@ -2430,10 +2484,10 @@ async def _ai_reply_to(update: Update, question: str,
             "⚠️ <b>The AI could not answer right now.</b>\n"
             "<i>Please try again in a minute.</i>")
         return
-    await edit_or_reply(
-        update, placeholder,
-        "🤖 <b>AI</b>\n<blockquote><b>"
-        + html.escape(cleaned) + "</b></blockquote>")
+    # Raj (31 Dec): AI jawab aam user jaisa saada text — bold
+    # nahi, emoji nahi, "AI" naam nahi, quote block nahi. Bas
+    # jawab ka text, jaise koi dost message bhej raha ho.
+    await edit_or_reply(update, placeholder, cleaned, plain=True)
 
 
 async def cmd_ai(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
