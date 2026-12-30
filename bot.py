@@ -36,6 +36,12 @@ Commands:
                      se nahi banta). Free key chahiye: Render
                      Environment me GEMINI_API_KEY ya GROQ_API_KEY
                      (README dekho) — key code me kabhi nahi
+  /startai           AI mode chalu (sirf group me): uske baad bot
+                     group ke har aam message ka AI se reply karega,
+                     /ai likhne ki zaroorat nahi. Haal DB me save
+                     rehta hai, redeploy ke baad bhi waisa hi
+  /close             AI mode band (sirf group me): phir aam
+                     message par bot chup, sirf /ai se jawab
 
 Calculator: group/private me seedha equation likho (jaise 3+5 ya
 1500*2.5), bina kisi command ke bot jawab de deta hai. Sirf saaf
@@ -716,15 +722,69 @@ def calculator_reply(text: Optional[str]) -> Optional[str]:
 
 async def on_plain_message(update: Update,
                            context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Bina command wala message: saaf equation ho to jawab do,
-    baaki sab par chup raho."""
+    """Bina command wala message.
+
+    Pehle calculator: saaf equation ho to wahi jawab de, AI mode
+    chalu ho tab bhi (purana vyavhaar na toote). Uske baad, group
+    me AI mode (/startai) chalu ho to har aam text message ka AI
+    se reply jata hai, usi message par reply jod ke — wallet
+    address ho to /ai wala asal on-chain data wala rasta hi
+    chalta hai. AI mode band ho, private chat ho, ya message
+    khaali/sticker/photo type ho (text hi na ho) to chup raho.
+    Command yahan aate hi nahi (filter hata deta hai), phir bhi
+    "/" wala message AI ko kabhi nahi jata."""
     message = update.effective_message
     user = update.effective_user
     if message is None or user is None or getattr(user, "is_bot", False):
         return
+    text = (message.text or "").strip()
+    if not text or text.startswith("/"):
+        return
     answer = calculator_reply(message.text)
     if answer:
         await reply(update, answer)
+        return
+    if not is_group(update):
+        return
+    chat_id = update.effective_chat.id
+    if store.get_ai_mode(chat_id) is None:
+        return
+    if len(text) > AI_MAX_QUESTION_CHARS or not _ai_providers():
+        # Bahut lamba paste ya key gayab — har message par error
+        # ki baarish nahi, chup chaap chhod do.
+        return
+    # Free limit ki hifazat: ek group me ek samay me ek hi AI
+    # jawab chale, baaki line me lagein. Line hadd se lambi ho
+    # (tez spam) to naye message chhod do — bot atke nahi aur
+    # aam baatcheet ka har message ka jawab mile.
+    pending = _ai_mode_pending.get(chat_id, 0)
+    if pending >= AI_MODE_MAX_PENDING:
+        return
+    _ai_mode_pending[chat_id] = pending + 1
+    lock = _ai_mode_locks.setdefault(chat_id, asyncio.Lock())
+    try:
+        placeholder = await reply(update, "🤖 <b>Thinking…</b>")
+        async with lock:
+            if store.get_ai_mode(chat_id) is None:
+                # Line me lage-lage /close ho gaya — jawab mat do,
+                # placeholder hata do.
+                try:
+                    await placeholder.delete()
+                except Exception:
+                    await edit_or_reply(
+                        update, placeholder,
+                        "🤖 <b>AI mode is off now.</b>")
+                return
+            await _ai_reply_to(update, text, placeholder=placeholder)
+    finally:
+        left = _ai_mode_pending.get(chat_id, 1) - 1
+        if left > 0:
+            _ai_mode_pending[chat_id] = left
+        else:
+            _ai_mode_pending.pop(chat_id, None)
+            if _ai_mode_locks.get(chat_id) is lock \
+                    and not lock.locked():
+                _ai_mode_locks.pop(chat_id, None)
 
 
 # ------------------------------------------------------------------ balance
@@ -929,6 +989,8 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 "• <code>/profile</code> — <b>your profile card photo (pfp, balance, highest transaction)</b>\n"
                 "• <code>/cross 0x111... 0x222...</code> — <b>last 24 hours history between two wallets, first one is the sender (sent / received with time)</b>\n"
                 "• <code>/ai your question</code> — <b>ask AI anything, answer in your language; give a wallet address and it answers from live on-chain data</b>\n"
+                "• <code>/startai</code> — <b>AI mode ON (group only): I reply to every message, no need to write /ai</b>\n"
+                "• <code>/close</code> — <b>AI mode OFF (group only): back to answering only /ai</b>\n"
                 "• <b>Just type an equation</b> like <code>3+5</code> or <code>1500*2.5</code> — <b>I will answer directly, no command needed</b>\n"
                 "• <code>/unlink</code> — <b>remove your address</b>"
                 "</blockquote>\n"
@@ -1890,6 +1952,9 @@ AI_PROVIDER_TIMEOUT = 20.0       # ek provider par isse zyada nahi
 AI_COOLDOWN_SECONDS = 5.0        # free limit spam se na ude
 AI_MAX_WALLETS = 2               # ek sawal me zyada se zyada 2 wallet
 AI_MAX_TX_LINES = 20             # AI ko haal ki 20 transaction
+AI_MODE_MAX_PENDING = 4          # AI mode me ek group me ek saath
+                                 # line me lage jawab ki hadd
+                                 # (1 chalta hua + 3 line me)
 
 _AI_SYSTEM_PROMPT = (
     "You are the funny dost (friend) inside a small Telegram group "
@@ -1937,6 +2002,10 @@ _AI_SYSTEM_PROMPT = (
 
 _AI_ADDRESS_RE = re.compile(r"0x[a-fA-F0-9]{40}")
 _ai_cooldowns: dict[int, float] = {}
+_ai_mode_locks: dict[int, asyncio.Lock] = {}   # AI mode: ek group
+                                               # me ek samay me ek
+                                               # hi AI jawab chale
+_ai_mode_pending: dict[int, int] = {}          # line me lage jawab
 _ai_client = None        # shared httpx.AsyncClient, lazily created
 _ai_transport = None     # tests ke liye nakli transport (mock)
 
@@ -2313,6 +2382,59 @@ _AI_USAGE = (
     "batao 0x...</code>\n"
     "<code>/ai USDT aur USDC me kya farak hai?</code></blockquote>")
 
+_AI_NOT_SET_UP = (
+    "🤖 <b>AI is not set up yet.</b>\n"
+    "<blockquote><b>The admin needs to add a free "
+    "AI key in Render Environment:</b> "
+    "<code>GEMINI_API_KEY</code> <b>(free from "
+    "aistudio.google.com) or</b> "
+    "<code>GROQ_API_KEY</code> <b>(free from "
+    "console.groq.com/keys).</b></blockquote>")
+
+
+async def _ai_reply_to(update: Update, question: str,
+                       placeholder=None) -> None:
+    """Sawaal ka AI jawab usi message par reply jod ke do.
+
+    /ai aur AI mode (/startai) dono yahi rasta use karte hain —
+    wallet address ho to asal on-chain data pehle aata hai,
+    andaaz wahi funny dost wala. Placeholder pehle se bheja ho
+    (AI mode me line ke liye) to wahi edit hota hai, warna yahi
+    bhejta hai. Fail par saaf error, chuppi kabhi nahi."""
+    if placeholder is None:
+        placeholder, answer = await _placeholder_while(
+            update, "🤖 <b>Thinking…</b>",
+            asyncio.wait_for(_ai_answer(question),
+                             timeout=AI_TOTAL_TIMEOUT + 10))
+    else:
+        try:
+            answer = await asyncio.wait_for(
+                _ai_answer(question),
+                timeout=AI_TOTAL_TIMEOUT + 10)
+        except BaseException as exc:  # neeche saaf error banega
+            answer = exc
+    if isinstance(answer, BaseException):
+        if not isinstance(answer, AiError):
+            log.exception("AI jawab me unexpected error",
+                          exc_info=answer)
+        await edit_or_reply(
+            update, placeholder,
+            "⚠️ <b>The AI could not answer right now.</b>\n"
+            "<i>It may be busy or its free limit is over — please "
+            "try again in a minute.</i>")
+        return
+    cleaned = _clean_ai_answer(str(answer))
+    if not cleaned:
+        await edit_or_reply(
+            update, placeholder,
+            "⚠️ <b>The AI could not answer right now.</b>\n"
+            "<i>Please try again in a minute.</i>")
+        return
+    await edit_or_reply(
+        update, placeholder,
+        "🤖 <b>AI</b>\n<blockquote><b>"
+        + html.escape(cleaned) + "</b></blockquote>")
+
 
 async def cmd_ai(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """AI se sawal puchho — jawab sawal ki bhasha me. Sawaal me
@@ -2341,45 +2463,93 @@ async def cmd_ai(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                     "again.</b></blockquote>")
         return
     if not _ai_providers():
-        await reply(update,
-                    "🤖 <b>AI is not set up yet.</b>\n"
-                    "<blockquote><b>The admin needs to add a free "
-                    "AI key in Render Environment:</b> "
-                    "<code>GEMINI_API_KEY</code> <b>(free from "
-                    "aistudio.google.com) or</b> "
-                    "<code>GROQ_API_KEY</code> <b>(free from "
-                    "console.groq.com/keys).</b></blockquote>")
+        await reply(update, _AI_NOT_SET_UP)
         return
     if _ai_on_cooldown(user.id):
         await reply(update,
                     "⏳ <b>Please wait a few seconds and ask "
                     "again</b> — <i>the AI needs a moment.</i>")
         return
-    placeholder, answer = await _placeholder_while(
-        update, "🤖 <b>Thinking…</b>",
-        asyncio.wait_for(_ai_answer(question),
-                         timeout=AI_TOTAL_TIMEOUT + 10))
-    if isinstance(answer, BaseException):
-        if not isinstance(answer, AiError):
-            log.exception("AI jawab me unexpected error",
-                          exc_info=answer)
-        await edit_or_reply(
-            update, placeholder,
-            "⚠️ <b>The AI could not answer right now.</b>\n"
-            "<i>It may be busy or its free limit is over — please "
-            "try again in a minute.</i>")
+    await _ai_reply_to(update, question)
+
+
+def _ai_group_only_text(command: str) -> str:
+    """AI mode pure group ka hai — private chat me /startai ya
+    /close dabaye to saaf mana, wahan mode chalu/band nahi."""
+    return (f"⚠️ <b><code>/{command}</code> is for the group "
+            "only.</b>\n"
+            "<blockquote><b>AI mode belongs to the whole group — "
+            "send</b> "
+            f"<code>/{command}</code> <b>in the group.</b>"
+            "</blockquote>")
+
+
+async def cmd_startai(update: Update,
+                      context: ContextTypes.DEFAULT_TYPE) -> None:
+    """AI mode chalu karo (sirf group me): uske baad bot group ke
+    har aam message ka AI se reply karega, /ai likhne ki zaroorat
+    nahi, jab tak koi /close na dabaye. Haal DB me save rehta hai
+    — redeploy/restart ke baad bhi chalu rehta hai. Dobara
+    /startai aaye to already running, reset nahi. Key na lagi ho
+    to mode chalu hi nahi hota, pehle saaf bata do."""
+    user = update.effective_user
+    store.touch_username(user.id, user.username)
+    if not is_group(update):
+        await reply(update, _ai_group_only_text("startai"))
         return
-    cleaned = _clean_ai_answer(str(answer))
-    if not cleaned:
-        await edit_or_reply(
-            update, placeholder,
-            "⚠️ <b>The AI could not answer right now.</b>\n"
-            "<i>Please try again in a minute.</i>")
+    if not _ai_providers():
+        await reply(update, _AI_NOT_SET_UP)
         return
-    await edit_or_reply(
-        update, placeholder,
-        "🤖 <b>AI</b>\n<blockquote><b>"
-        + html.escape(cleaned) + "</b></blockquote>")
+    mode, created = store.start_ai_mode(
+        update.effective_chat.id, user.id,
+        started_by_username=user.username,
+        started_by_name=user.first_name)
+    starter = _session_starter_name(mode)
+    if created:
+        await reply(update,
+                    "🤖 <b>AI mode ON!</b>\n"
+                    f"<blockquote><b>Started by {starter}.</b>\n"
+                    "<b>Now I will reply to every message in this "
+                    "group — no need to write</b> <code>/ai</code>"
+                    "<b>.</b></blockquote>\n"
+                    "<i>Send</i> <code>/close</code> <i>to stop "
+                    "it.</i>")
+    else:
+        await reply(update,
+                    "⏳ <b>AI mode already running</b>\n"
+                    f"<blockquote><b>Started by {starter} — I am "
+                    "already replying to every message.</b>"
+                    "</blockquote>\n"
+                    "<i>Send</i> <code>/close</code> <i>to stop "
+                    "it.</i>")
+
+
+async def cmd_close(update: Update,
+                    context: ContextTypes.DEFAULT_TYPE) -> None:
+    """AI mode band karo (sirf group me): uske baad aam message
+    par bot chup rahega (calculator wala vyavhaar barkarar),
+    jawab sirf /ai se milega."""
+    user = update.effective_user
+    store.touch_username(user.id, user.username)
+    if not is_group(update):
+        await reply(update, _ai_group_only_text("close"))
+        return
+    was_on = store.close_ai_mode(update.effective_chat.id)
+    if was_on:
+        await reply(update,
+                    "🤖 <b>AI mode OFF.</b>\n"
+                    "<blockquote><b>I will not reply to every "
+                    "message now.</b></blockquote>\n"
+                    "<i>Ask with</i> <code>/ai your question</code>"
+                    "<i>, or send</i> <code>/startai</code> "
+                    "<i>to turn AI mode on again.</i>")
+    else:
+        await reply(update,
+                    "🤖 <b>AI mode is already off.</b>\n"
+                    "<blockquote><b>I am not replying to every "
+                    "message.</b></blockquote>\n"
+                    "<i>Send</i> <code>/startai</code> <i>to turn "
+                    "it on.</i>")
 
 
 # ------------------------------------------------------------------ profile
@@ -2887,11 +3057,14 @@ def build_application(token: Optional[str] = None) -> Application:
     app.add_handler(CommandHandler("profile", cmd_profile))
     app.add_handler(CommandHandler("cross", cmd_cross))
     app.add_handler(CommandHandler("ai", cmd_ai))
+    app.add_handler(CommandHandler("startai", cmd_startai))
+    app.add_handler(CommandHandler("close", cmd_close))
     app.add_handler(CallbackQueryHandler(on_tx_button, pattern=r"^tx:"))
     app.add_handler(CallbackQueryHandler(on_calculate_button, pattern=r"^(calc|hist):"))
-    # Calculator: bina command wala aam message. Command yahan kabhi
-    # nahi aayenge (filters.COMMAND hata diya hai), aur handler sirf
-    # saaf equation par jawab deta hai, baaki sab par chup rehta hai.
+    # Bina command wala aam message: pehle calculator (saaf
+    # equation), phir AI mode (/startai chalu ho to har message ka
+    # AI reply). Command yahan kabhi nahi aayenge (filters.COMMAND
+    # hata diya hai).
     # Dhyaan: group me aam message bot ko dikhe iske liye BotFather
     # me privacy mode Disable hona chahiye (reply wale /balance ke
     # liye pehle se wahi setting chahiye thi).
