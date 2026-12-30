@@ -757,3 +757,98 @@ class Store:
             self._conn.commit()
             self._state_cache[self._group_session_key(chat_id)] = None
             return session
+
+    # ---------------------------------------------------------- AI mode
+    # /startai se /close tak bot group ke har aam message ka AI se
+    # jawab deta hai (Raj, 31 Dec). Haal har group ka alag, chat_id
+    # ke hisaab se state table me save — DATABASE_URL (Postgres) par
+    # redeploy/restart ke baad mode waisa hi rehta hai jaisa tha:
+    # chalu tha to chalu, band tha to band. Band = key hi nahi hai.
+
+    @staticmethod
+    def _ai_mode_key(chat_id: int) -> str:
+        return f"ai_mode:{int(chat_id)}"
+
+    @staticmethod
+    def _parse_ai_mode(value: Optional[str]) -> Optional[dict]:
+        if not value:
+            return None
+        try:
+            data = json.loads(value)
+            if not data.get("enabled"):
+                return None
+            return {
+                "enabled": True,
+                "started_at": int(data.get("started_at") or 0),
+                "started_by_id": data.get("started_by_id"),
+                "started_by_username":
+                    data.get("started_by_username"),
+                "started_by_name": data.get("started_by_name"),
+            }
+        except (TypeError, ValueError, AttributeError):
+            return None
+
+    def _read_ai_mode_locked(self, chat_id: int) -> Optional[dict]:
+        """AI mode hamesha seedha DB se padho, cache se kabhi nahi —
+        restart/redeploy ke baad asal haal DB me hi hai."""
+        key = self._ai_mode_key(chat_id)
+        row = self._execute(
+            "SELECT value FROM state WHERE key = ?", (key,)).fetchone()
+        value = row["value"] if row else None
+        self._state_cache[key] = value
+        return self._parse_ai_mode(value)
+
+    def get_ai_mode(self, chat_id: int) -> Optional[dict]:
+        """Is group me AI mode chalu hai to uski jaankari, warna
+        None. DB se fresh padhta hai."""
+        with self._lock:
+            return self._read_ai_mode_locked(int(chat_id))
+
+    def start_ai_mode(
+            self, chat_id: int, started_by_id: int,
+            started_by_username: Optional[str] = None,
+            started_by_name: Optional[str] = None,
+            now_epoch: Optional[int] = None) -> tuple[dict, bool]:
+        """Is group ka AI mode chalu karo. Pehle se chalu ho to
+        purani jaankari hi rehti hai — dobara /startai par reset
+        nahi. Returns (mode_dict, naya_chalu_hua_ya_nahi)."""
+        chat_id = int(chat_id)
+        mode = {
+            "enabled": True,
+            "started_at": int(now_epoch if now_epoch is not None
+                              else time.time()),
+            "started_by_id": int(started_by_id),
+            "started_by_username": started_by_username,
+            "started_by_name": started_by_name,
+        }
+        with self._lock:
+            existing = self._read_ai_mode_locked(chat_id)
+            if existing is not None:
+                return existing, False
+            cur = self._execute(
+                "INSERT INTO state (key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO NOTHING",
+                (self._ai_mode_key(chat_id), json.dumps(mode)),
+            )
+            self._conn.commit()
+            created = cur.rowcount > 0
+            saved = self._read_ai_mode_locked(chat_id)
+            if saved is not None:
+                return saved, created
+            # Kharab/band purani value padi thi — nayi likh do.
+            self._set_state_locked(self._ai_mode_key(chat_id),
+                                   json.dumps(mode))
+            return mode, True
+
+    def close_ai_mode(self, chat_id: int) -> bool:
+        """Is group ka AI mode band karo. Chalu tha to True,
+        pehle se band tha to False."""
+        chat_id = int(chat_id)
+        with self._lock:
+            was_on = self._read_ai_mode_locked(chat_id) is not None
+            self._execute(
+                "DELETE FROM state WHERE key = ?",
+                (self._ai_mode_key(chat_id),))
+            self._conn.commit()
+            self._state_cache[self._ai_mode_key(chat_id)] = None
+            return was_on
