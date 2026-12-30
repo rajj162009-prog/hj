@@ -1967,7 +1967,11 @@ async def cmd_cross(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 # na ho to bolo pata nahi, number kabhi mat banao.
 
 AI_MAX_QUESTION_CHARS = 1000     # isse lamba sawal saaf mana
-AI_MAX_ANSWER_CHARS = 3500       # Telegram message ki hadd ke andar
+AI_MAX_ANSWER_CHARS = 600        # aam jawab: dost ke chat jaisa
+                                 # chhota, bada paragraph kabhi nahi
+AI_DETAIL_MAX_ANSWER_CHARS = 1800  # user khud detail mange tab
+AI_MAX_TOKENS = 160              # aam jawab ke token ki hadd
+AI_DETAIL_MAX_TOKENS = 500       # detail mange tab
 AI_TOTAL_TIMEOUT = 40.0          # wallet data + AI, kul wait bandha
 AI_PROVIDER_TIMEOUT = 20.0       # ek provider par isse zyada nahi
 AI_COOLDOWN_SECONDS = 5.0        # free limit spam se na ude
@@ -1992,9 +1996,16 @@ _AI_SYSTEM_PROMPT = (
     "- Reply in the same language and script as the question: "
     "Hinglish (Roman Hindi) question -> Hinglish answer, English -> "
     "English, Hindi -> Hindi.\n"
-    "- Keep the answer short and chat-like (about 150 words at "
-    "most, unless a short list is needed). No long lecture. Plain "
-    "lines or simple bullets only — no markdown headings, no "
+    "- Jawab dost ke chat message jaisa CHHOTA rakho: aam taur "
+    "par 1-2 line, zyada se zyada 3 chhoti line (about 40 words "
+    "at most). Bada paragraph, bhashan (lecture), point-wali "
+    "list, dohraav (repeating the same thing) bilkul nahi. Baat "
+    "seedhi bolo, funny andaaz barkarar rakho. Wallet/hisaab "
+    "wala jawab bhi sirf kaam ke number ek-do line me — poori "
+    "kahani nahi. Sirf jab user khud detail me samjhane ko bole "
+    "(jaise 'detail me bata'), tab thoda lamba chalega — tab bhi "
+    "saaf aur bandha hua, zyada se zyada 8 chhoti line, "
+    "paragraph ki deewar kabhi nahi. No markdown headings, no "
     "tables, no bold markers. Write plain text only like a normal "
     "user typing in the group: no emoji at all, no markdown, and "
     "never start with a label like 'AI:' — just say the thing "
@@ -2091,6 +2102,19 @@ _AI_EXPLAIN_WORDS = (
 _AI_HINGLISH_WORDS = (
     "kya", "hai", "bhai", "mera", "mujhe", "kitna", "wala",
     "nahi", "ye", "iska", "uski", "karke", "chahiye", "hoga")
+# Raj (31 Dec): jawab chhota hi rahe; sirf user khud detail
+# mange tab thoda lamba chalega.
+_AI_DETAIL_WORDS = (
+    "detail me", "detail mein", "in detail", "detail se",
+    "vistar se", "poora samjhao", "pura samjhao",
+    "poori baat", "puri baat", "step by step", "lamba bata",
+    "sab kuch bata", "explain in detail", "full detail")
+
+
+def _ai_wants_detail(question: str) -> bool:
+    """User ne khud detail me samjhane ko bola hai kya?"""
+    text = " " + question.lower() + " "
+    return any(word in text for word in _AI_DETAIL_WORDS)
 
 
 def _ai_preferred_provider(question: str,
@@ -2158,13 +2182,14 @@ async def _ai_post(url: str, headers: dict, payload: dict,
 
 async def _ask_gemini(provider: dict, system: str, user_text: str,
                       timeout: float,
-                      temperature: float = 0.4) -> str:
+                      temperature: float = 0.4,
+                      max_tokens: int = AI_MAX_TOKENS) -> str:
     url = ("https://generativelanguage.googleapis.com/v1beta/models/"
            f"{provider['model']}:generateContent")
     payload = {
         "systemInstruction": {"parts": [{"text": system}]},
         "contents": [{"role": "user", "parts": [{"text": user_text}]}],
-        "generationConfig": {"maxOutputTokens": 700,
+        "generationConfig": {"maxOutputTokens": max_tokens,
                              "temperature": temperature},
     }
     # Key header me jati hai, URL me kabhi nahi (logs me na dikhe).
@@ -2186,15 +2211,18 @@ async def _ask_gemini(provider: dict, system: str, user_text: str,
 
 async def _ask_groq(provider: dict, system: str, user_text: str,
                     timeout: float,
-                    temperature: float = 0.4) -> str:
+                    temperature: float = 0.4,
+                    max_tokens: int = AI_MAX_TOKENS) -> str:
     payload = {
         "model": provider["model"],
         "messages": [{"role": "system", "content": system},
                      {"role": "user", "content": user_text}],
         "temperature": temperature,
         # GPT-OSS reasoning model hai: sochne ke token bhi isi
-        # hadd me ginte hain, isliye jawab se zyada rakha hai.
-        "max_completion_tokens": 900,
+        # hadd me ginte hain, isliye jawab ki hadd se kuch zyada
+        # rakha hai — phir bhi pehle se bahut kam, taaki lamba
+        # paragraph bane hi na.
+        "max_completion_tokens": max_tokens + 200,
     }
     if provider["model"].startswith("openai/gpt-oss"):
         payload["reasoning_effort"] = "low"
@@ -2236,6 +2264,10 @@ async def ask_ai(question: str, wallet_context: str = "",
         user_text += ("Wallet data fetched live from the blockchain "
                       "(facts only):\n" + wallet_context + "\n\n")
     user_text += "Question: " + question
+    # Jawab chhota hi bane: aam sawal par token ki hadd kam,
+    # user khud detail mange tabhi zyada.
+    max_tokens = (AI_DETAIL_MAX_TOKENS if _ai_wants_detail(question)
+                  else AI_MAX_TOKENS)
     deadline = time.monotonic() + max(5.0, float(timeout))
     last_error: Optional[Exception] = None
     for provider in providers:
@@ -2246,7 +2278,7 @@ async def ask_ai(question: str, wallet_context: str = "",
         try:
             return await ask(provider, _AI_SYSTEM_PROMPT, user_text,
                              min(AI_PROVIDER_TIMEOUT, remaining),
-                             temperature)
+                             temperature, max_tokens)
         except Exception as exc:  # limit/fail/network — dusra try karo
             # Key ya jawab ka hissa log me kabhi nahi, sirf wajah.
             log.warning("AI provider %s fail: %s",
@@ -2373,7 +2405,8 @@ async def _ai_answer(question: str) -> str:
     return await ask_ai(question, wallet_context=context)
 
 
-def _clean_ai_answer(answer: str) -> str:
+def _clean_ai_answer(answer: str,
+                     max_chars: int = AI_MAX_ANSWER_CHARS) -> str:
     """AI ke jawab ko saada text banao (Raj, 31 Dec): aam user ke
     message jaisa — markdown ke nishan (**bold**, # heading,
     `code`, link, quote) hatao, emoji hatao, shuru ka "AI:"
@@ -2410,8 +2443,17 @@ def _clean_ai_answer(answer: str) -> str:
     text = re.sub(r"[ \t]{2,}", " ", text)
     text = re.sub(r"[ \t]+\n", "\n", text)
     text = re.sub(r"\n{3,}", "\n\n", text).strip()
-    if len(text) > AI_MAX_ANSWER_CHARS:
-        text = text[:AI_MAX_ANSWER_CHARS].rstrip() + "…"
+    if len(text) > max_chars:
+        # Hadd par kaatna pade to aadha vaakya na jaye: aakhri
+        # poore vaakya (./!/? par khatam) tak rakho. Aisa vaakya
+        # hadd ke aadhe se pehle hi khatam ho raha ho to shabd
+        # ki hadd par kaat ke … lagao.
+        cut = text[:max_chars]
+        ends = [m.end() for m in re.finditer(r"[.!?।](?:\s|$)", cut)]
+        if ends and ends[-1] > max_chars // 2:
+            text = cut[:ends[-1]].strip()
+        else:
+            text = cut.rsplit(" ", 1)[0].rstrip() + "…"
     return text
 
 
@@ -2477,7 +2519,12 @@ async def _ai_reply_to(update: Update, question: str,
             "<i>It may be busy or its free limit is over — please "
             "try again in a minute.</i>")
         return
-    cleaned = _clean_ai_answer(str(answer))
+    # Raj (31 Dec): jawab chhota hi jaye — aam sawal par 600
+    # akshar ki hadd, user khud detail mange tab zyada.
+    cleaned = _clean_ai_answer(
+        str(answer),
+        AI_DETAIL_MAX_ANSWER_CHARS if _ai_wants_detail(question)
+        else AI_MAX_ANSWER_CHARS)
     if not cleaned:
         await edit_or_reply(
             update, placeholder,
