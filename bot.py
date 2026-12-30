@@ -24,6 +24,10 @@ Commands:
                       samay group session ka hi lagega)
   /profile           apna profile card photo (pfp, balance, highest tx)
                      (reply/@username se us bande ka card)
+  /cross 0x... 0x... do wallet ke aapas ki pichhle 24 ghante ki
+                     history, pehle wale ko sender maan ke
+                     (kitni bheji, kitni receive hui, samay ke saath;
+                      hamesha 24 ghante, group session se alag)
 
 Calculator: group/private me seedha equation likho (jaise 3+5 ya
 1500*2.5), bina kisi command ke bot jawab de deta hai. Sirf saaf
@@ -915,6 +919,7 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 "• <code>/history</code> — <b>every transaction, one by one (Today / Lifetime)</b>\n"
                 "• <code>/today</code> — <b>live on-chain hisaab: who owes you, who you owe (group session running = fresh from /start until /end, otherwise last 24 hours)</b>\n"
                 "• <code>/profile</code> — <b>your profile card photo (pfp, balance, highest transaction)</b>\n"
+                "• <code>/cross 0x111... 0x222...</code> — <b>last 24 hours history between two wallets, first one is the sender (sent / received with time)</b>\n"
                 "• <b>Just type an equation</b> like <code>3+5</code> or <code>1500*2.5</code> — <b>I will answer directly, no command needed</b>\n"
                 "• <code>/unlink</code> — <b>remove your address</b>"
                 "</blockquote>\n"
@@ -1676,6 +1681,172 @@ async def cmd_end(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     store.end_group_session(update.effective_chat.id)
 
 
+# ------------------------------------------------------------------ cross
+# /cross 0x111... 0x222... — do wallet ke AAPAS ki pichhle
+# 24 ghante ki history, pehle wale ko sender (main banda) maan ke:
+# kitni bheji, kitni receive hui, har transaction samay ke saath.
+# History seedha blockchain se live scan hokar aati hai (BNBScan
+# wala rasta jo /today use karta hai), bot ke saved data se nahi.
+# Sirf pehle address ka scan kaafi hai: dono ke beech ki har direct
+# transfer usi ke feed me aati hai. Ye hisaab group session se
+# bilkul alag hai — session chalu ho tab bhi /cross hamesha
+# pichhle 24 ghante ka hi rahega (Raj ne 24 hour kaha hai).
+
+CROSS_MAX_LINES = 20
+_CROSS_USAGE = ("<blockquote><code>/cross 0x111... 0x222...</code>\n"
+                "<b>First address is the sender, second is the "
+                "other wallet.</b></blockquote>")
+
+
+def _cross_party(address: str) -> str:
+    """Address dikhane ka roop: linked dost ho to naam/@username
+    chhote address ke saath, na ho to sirf chhota address (code me,
+    tap karke copy ho jaye). display_name khud bold/code lagata
+    hai — caller iske upar alag <b> na lagaye."""
+    row = store.get_by_address(address)
+    if row:
+        return (f"{display_name(row, address)} · "
+                f"<code>{html.escape(short_address(address))}</code>")
+    return f"<code>{html.escape(short_address(address))}</code>"
+
+
+def cross_text(sender_addr: str, other_addr: str,
+               transfers: list[dict], since_epoch: int) -> str:
+    """Dono wallet ke beech ki 24 ghante ki history, pehle
+    (sender) ke nazariye se: har transaction samay (IST) ke saath,
+    aakhir me token-wise Total Sent / Total Received / Net.
+    Token alag-alag, jod kabhi nahi milta; 0.01 se kam, 24 ghante
+    se purani aur teesre wallet wali transaction ginna nahi.
+    List lambi ho to haal ki 20 dikhti hain, total/net hamesha
+    poora sahi rehta hai."""
+    pair = []
+    totals: dict[str, dict] = {}
+    for tx in transfers:
+        if int(tx.get("timestamp") or 0) < since_epoch:
+            continue
+        symbol = tx.get("token_symbol")
+        amount = int(tx.get("amount_wei") or 0)
+        if symbol not in _TOKEN_ORDER or \
+                not meets_min_tx_amount(amount, symbol=symbol):
+            continue
+        from_addr, to_addr = tx.get("from_addr"), tx.get("to_addr")
+        if from_addr == sender_addr and to_addr == other_addr:
+            direction = "Sent"
+        elif from_addr == other_addr and to_addr == sender_addr:
+            direction = "Received"
+        else:
+            continue  # teesra wallet / khud ko bheja — is jodi ka nahi
+        pair.append((int(tx["timestamp"]), direction, amount, symbol))
+        entry = totals.setdefault(symbol, {"sent": 0, "received": 0})
+        entry["sent" if direction == "Sent" else "received"] += amount
+    pair.sort(key=lambda item: item[0])
+
+    head = ["🔀 <b>Cross History — Last 24 Hours</b>",
+            f"<b>Sender:</b> {_cross_party(sender_addr)}",
+            f"<b>Other:</b> {_cross_party(other_addr)}",
+            _SEPARATOR]
+    note = ("<i>Live on-chain via BNBScan · direct BNB and "
+            "USDT/USDC transfers between these two wallets only.</i>")
+    if not pair:
+        return "\n".join([
+            *head,
+            "<blockquote><i>No transactions between these wallets "
+            "in the last 24 hours.</i></blockquote>",
+            note])
+
+    shown = pair[-CROSS_MAX_LINES:]
+    list_lines = []
+    if len(pair) > CROSS_MAX_LINES:
+        list_lines.append(
+            f"<i>Showing latest {CROSS_MAX_LINES} of "
+            f"{len(pair)} transactions</i>")
+    for stamp, direction, amount, symbol in shown:
+        list_lines.append(
+            f"<b>• {direction} {_money(amount, symbol)}</b> · "
+            f"<i>{_fmt_ist(stamp)}</i>")
+    quote = "<blockquote expandable>" if len(list_lines) > 10 \
+        else "<blockquote>"
+    lines = [*head,
+             quote + "\n".join(list_lines) + "</blockquote>",
+             _SEPARATOR]
+    for symbol in sorted(totals, key=lambda s: _TOKEN_ORDER.get(s, 9)):
+        entry = totals[symbol]
+        net = entry["sent"] - entry["received"]
+        lines.append(
+            f"<b>Total Sent: {_money(entry['sent'], symbol)}</b>")
+        lines.append(
+            f"<b>Total Received: "
+            f"{_money(entry['received'], symbol)}</b>")
+        if net > 0:
+            lines.append(
+                f"🧾 <b>Net: Sent {_money(net, symbol)} more</b>")
+        elif net < 0:
+            lines.append(
+                f"🧾 <b>Net: Received {_money(-net, symbol)} more</b>")
+        else:
+            lines.append(
+                f"🧾 <b>Net: Settled ({html.escape(symbol)})</b>")
+    lines.append(note)
+    return "\n".join(lines)
+
+
+async def cmd_cross(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Do wallet ke aapas ki pichhle 24 ghante ki history, pehle
+    wale ko sender maan ke, blockchain se live scan karke.
+    Hamesha 24 ghante — group session chalu ho tab bhi wahi."""
+    user = update.effective_user
+    store.touch_username(user.id, user.username)
+    args = [arg.strip().strip(",") for arg in (context.args or [])
+            if arg.strip().strip(",")]
+    if len(args) != 2:
+        await reply(update,
+                    "<b>Please give two wallet addresses, like "
+                    "this:</b>\n" + _CROSS_USAGE)
+        return
+    try:
+        sender_addr = validate_address(args[0])
+        other_addr = validate_address(args[1])
+    except InvalidAddress as exc:
+        await reply(update, f"⚠️ <b>{html.escape(str(exc))}</b>\n"
+                            + _CROSS_USAGE)
+        return
+    if sender_addr == other_addr:
+        await reply(update,
+                    "<b>Both addresses are the same wallet.</b>\n"
+                    "<blockquote><b>Give two different wallets — "
+                    "first the sender, then the other one:</b>\n"
+                    "<code>/cross 0x111... 0x222...</code>"
+                    "</blockquote>")
+        return
+    if on_cooldown(user.id):
+        await reply(update, "⏳ <b>Please wait a few seconds and try again</b> — "
+                            "<i>checking the blockchain takes a moment.</i>")
+        return
+    since_epoch = int(time.time()) - TODAY_WINDOW_SECONDS
+    placeholder, transfers = await _placeholder_while(
+        update, "⏳ <b>Checking the blockchain…</b>",
+        live_history.fetch_transfers(
+            sender_addr, since_epoch, timeout=25.0))
+    if isinstance(transfers, LiveHistoryError):
+        log.warning("live history lookup fail", exc_info=transfers)
+        await edit_or_reply(
+            update, placeholder,
+            "⚠️ <b>Couldn't check the blockchain right now.</b>\n"
+            "<i>The live history source is busy or unreachable — "
+            "please try again in a minute.</i>")
+        return
+    if isinstance(transfers, BaseException):
+        log.exception("cross history me unexpected error",
+                      exc_info=transfers)
+        await edit_or_reply(update, placeholder,
+                            "⚠️ <b>Something went wrong.</b>\n"
+                            "<i>Please try again in a little while.</i>")
+        return
+    await edit_or_reply(
+        update, placeholder,
+        cross_text(sender_addr, other_addr, transfers, since_epoch))
+
+
 # ------------------------------------------------------------------ profile
 # /profile: chaudi (1280x640) photo card, Dark App design — asli pfp
 # gol ghare me, asli naam/username, asli balance, asli stats.
@@ -2179,6 +2350,7 @@ def build_application(token: Optional[str] = None) -> Application:
     app.add_handler(CommandHandler("history", cmd_history))
     app.add_handler(CommandHandler("today", cmd_today))
     app.add_handler(CommandHandler("profile", cmd_profile))
+    app.add_handler(CommandHandler("cross", cmd_cross))
     app.add_handler(CallbackQueryHandler(on_tx_button, pattern=r"^tx:"))
     app.add_handler(CallbackQueryHandler(on_calculate_button, pattern=r"^(calc|hist):"))
     # Calculator: bina command wala aam message. Command yahan kabhi
